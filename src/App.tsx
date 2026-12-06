@@ -53,10 +53,12 @@ export default function App() {
   const [progress, setProgress] = useState(0);
   const [elapsed, setElapsed] = useState("");
   const [rxLabel, setRxLabel] = useState("");
+  const [isListening, setIsListening] = useState(false);
   const [resId, setResId] = useState<ResId>("medium");
   const [srcImg, setSrcImg] = useState<HTMLImageElement | null>(null);
   const [rxHasImage, setRxHasImage] = useState(false);
   const [rxHasWave, setRxHasWave] = useState(false);
+  void rxHasWave; void setRxHasWave; void rxLabel;
 
   const sendCtxRef = useRef<AudioContext | null>(null);
   const sendNodesRef = useRef<{ osc: OscillatorNode; gain: GainNode } | null>(null);
@@ -201,6 +203,7 @@ export default function App() {
   // ---------- receiver ----------
   const stopListen = useCallback(() => {
     listeningRef.current = false;
+    setIsListening(false);
     if (listenTimerRef.current) { clearInterval(listenTimerRef.current); listenTimerRef.current = null; }
     listenStreamRef.current?.getTracks().forEach((t) => t.stop());
     listenStreamRef.current = null;
@@ -241,6 +244,7 @@ export default function App() {
       return;
     }
     if (gen !== listenGenRef.current) { stream.getTracks().forEach((t) => t.stop()); return; }
+    setIsListening(true);
     const ctx = newAudioContext();
     listenCtxRef.current = ctx;
     void ctx.resume().catch(() => undefined);
@@ -297,7 +301,10 @@ export default function App() {
     ctx.clearRect(0, 0, W, H);
     const cx = W / 2, cy = H / 2;
     const base = Math.min(W, H) * 0.30;
-    const lvl = Math.min(1, levelSmoothRef.current * 6);
+    const idle = !listeningRef.current;
+    const lvl = idle
+      ? 0.10 + Math.sin(performance.now() / 900) * 0.05
+      : Math.min(1, levelSmoothRef.current * 6);
     const r = base * (1 + lvl * 0.55);
     // clean orb only: thin silver rim, empty black center
     ctx.beginPath();
@@ -317,7 +324,7 @@ export default function App() {
     const ctx = c.getContext("2d"); if (!ctx) return;
     const W = c.width, H = c.height;
     ctx.fillStyle = "#000"; ctx.fillRect(0, 0, W, H);
-    const lvl = Math.min(1, levelSmoothRef.current * 3);
+    const lvl = listeningRef.current ? Math.min(1, levelSmoothRef.current * 3) : 0;
     const bars = 36, bw = W / bars;
     for (let i = 0; i < bars; i++) {
       const target = lvl * (1 - (i / bars) * 0.35);
@@ -502,10 +509,9 @@ export default function App() {
     let raf = 0, alive = true;
     const loop = () => {
       if (!alive || listeningRef.current) { raf = requestAnimationFrame(loop); return; }
-      const tt = performance.now() / 1000;
-      levelSmoothRef.current = 0.045 + Math.sin(tt * 1.2) * 0.025;
+      levelSmoothRef.current = 0;
       drawOrbOrb();
-      if (!levelsRef.current?.hasAttribute("data-drawn")) drawLevels();
+      drawLevels();
       raf = requestAnimationFrame(loop);
     };
     raf = requestAnimationFrame(loop);
@@ -604,37 +610,21 @@ export default function App() {
       )}
 
       {screen === "listen" && (
-        <div className="card">
+        <div className="card listenCard">
           <button className="back" onClick={goStart}>← Back</button>
-          <div className="tinyWrap">
-            <div className="fieldLabel">LISTENING ORB</div>
-            <canvas ref={orbRef} width={448} height={448} className="orb" />
-            <figcaption>{listeningRef.current ? "Ring is live sound level" : "Breathing — tap Start listening"}</figcaption>
-          </div>
-          <div className="tinyWrap">
-            <div className="fieldLabel">SOUND LEVEL</div>
-            <canvas ref={levelsRef} width={480} height={56} className="levels" />
-          </div>
+          <canvas ref={orbRef} width={448} height={448} className="orb" />
+          <canvas ref={levelsRef} width={480} height={40} className="levels" />
           <div className="status live"><span className="dot" /><span>{statusText}</span></div>
-          <div className="tinyWrap">
-            <div className="fieldLabel">RECEIVED IMAGE — DRAWS LIVE</div>
-            <div className="placeholder">
-              <canvas ref={canvasRef} width={480} height={320} className="soundwave" />
-              {!rxHasImage && <div className="placeholderText">Waiting for tones…<small>Sender plays SSTV, this draws itself</small></div>}
-            </div>
-            <figcaption>{rxLabel || "Nothing yet — press Start listening"}</figcaption>
+          <div className="imageWrap">
+            <canvas ref={canvasRef} width={480} height={320} className="rxImage" />
+            {!rxHasImage && <div className="waitingHint">Waiting for tones…</div>}
           </div>
-          <div className="tinyWrap">
-            <div className="fieldLabel">INCOMING SOUNDWAVE</div>
-            <div className="placeholder">
-              <canvas ref={waveRef} width={480} height={110} className="soundwave" />
-              {!rxHasWave && <div className="placeholderText">Waiting for tones…<small>Live frequency stream appears here</small></div>}
-            </div>
+          <canvas ref={waveRef} width={480} height={72} className="waveStrip" />
+          <div className="actions">
+            <button className="primary stop" onClick={stopListen} disabled={!isListening}><StopIcon /> Stop</button>
+            <button className="primary" onClick={() => void startListen()} disabled={isListening}><SignalIcon /> Start listening</button>
           </div>
-          <button className="primary stop" onClick={stopListen}><StopIcon /> Stop</button>
-          <button className="primary" onClick={() => void startListen()}><SignalIcon /> Start listening</button>
-          <button className="back" onClick={resetRx}>Reset picture</button>
-          <p className="note">Pure SSTV decoder: it reads the changing frequencies and rebuilds the image. Phones close, volume up, quiet room.</p>
+          <p className="note short">Pure SSTV decoder — phones close, volume up, quiet room.</p>
         </div>
       )}
     </div>

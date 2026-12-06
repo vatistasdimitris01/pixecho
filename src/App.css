@@ -87,3 +87,15 @@ canvas.levels{display:block;width:100%;max-width:100%;background:#000;border:1px
 .placeholderText{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;color:#8a8a8e;font-size:14px;text-align:center;pointer-events:none;padding:12px}
 .placeholderText small{color:#55555a;font-size:12px}
 .placeholder .soundwave{border-style:dashed;border-color:#333336}
+
+/* clean receiver — one stack, no clutter */
+.listenCard{gap:14px}
+.listenCard .orb{width:176px;height:176px}
+.listenCard .levels{height:32px;border-radius:10px}
+.imageWrap{position:relative;width:100%}
+.rxImage{display:block;width:100%;background:#000;border:1px solid #1f1f1f;border-radius:18px;aspect-ratio:3/2}
+.waitingHint{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#6e6e73;font-size:14px;pointer-events:none}
+.waveStrip{display:block;width:100%;background:#000;border:1px solid #1f1f1f;border-radius:14px;height:52px}
+.actions{display:flex;flex-direction:column;gap:10px;width:100%}
+.note.short{font-size:12px}
+button.primary:disabled{opacity:.32;cursor:not-allowed}
