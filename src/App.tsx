@@ -1,23 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import "./App.css";
 import {
-  CANDIDATE_FREQS,
-  DEFAULT_WIDTH,
-  PIXEL_MS,
-  SYNC_DETECT_MS,
-  isSyncFreq,
-  buildToneSequence,
-  sequenceDurationMs,
-  parseHeaderNibbles,
+  BIT_MS, VIS_BIT_MS, CANDIDATE_FREQS,
+  FSYNC, F1, FVIS, FEOC,
+  DEFAULT_WIDTH, MAX_WIDTH, BITS_PER_PIXEL,
+  buildSSTVSequence, sequenceDurationMs, checksum,
 } from "./audio";
 
 type Screen = "start" | "send" | "listen";
-type Status = "idle" | "listening" | "sync" | "receiving" | "done" | "error" | "playing";
+type Status = "idle" | "listening" | "leader" | "vis" | "header" | "data" | "playing" | "done" | "error";
 
 function newAudioContext(): AudioContext {
   return new (window.AudioContext || (window as any).webkitAudioContext)();
 }
-
 
 const ArrowUpIcon = () => (
   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
@@ -35,577 +30,532 @@ const ArrowRightIcon = () => (
   <svg className="arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
 );
 
+// ---- Goertzel magnitude for one exact frequency over a sample window ----
+function goertzel(samples: Float32Array, freq: number, sampleRate: number): number {
+  const k = Math.round((samples.length * freq) / sampleRate);
+  const w = (2 * Math.PI * k) / samples.length;
+  const cw = Math.cos(w), c = 2 * cw;
+  let s0 = 0, s1 = 0, s2 = 0;
+  for (let i = 0; i < samples.length; i++) {
+    s0 = samples[i] + c * s1 - s2;
+    s2 = s1; s1 = s0;
+  }
+  return Math.sqrt(s1 * s1 + s2 * s2 - c * s1 * s2);
+}
+
 export default function App() {
   const [screen, setScreen] = useState<Screen>("start");
   const [status, setStatus] = useState<Status>("idle");
   const [statusText, setStatusText] = useState("Choose Sender or Receiver.");
-  const [imgURL, setImgURL] = useState<string>("");
+  const [imgURL, setImgURL] = useState("");
+  void imgURL;
   const [pixels, setPixels] = useState<{ width: number; height: number; data: Uint8Array } | null>(null);
   const [progress, setProgress] = useState(0);
   const [elapsed, setElapsed] = useState("");
+  const [rxLabel, setRxLabel] = useState("");
 
   const sendCtxRef = useRef<AudioContext | null>(null);
   const sendNodesRef = useRef<{ osc: OscillatorNode; gain: GainNode } | null>(null);
   const sendTimerRef = useRef<number | null>(null);
   const sendStartRef = useRef(0);
+  const sendTotalRef = useRef(0);
 
   const listenCtxRef = useRef<AudioContext | null>(null);
   const listenStreamRef = useRef<MediaStream | null>(null);
   const listenAnalyserRef = useRef<AnalyserNode | null>(null);
   const listenTimerRef = useRef<number | null>(null);
-  const orbRafRef = useRef<number>(0);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const orbRef = useRef<HTMLCanvasElement | null>(null);
   const levelsRef = useRef<HTMLCanvasElement | null>(null);
-  const soundwaveRef = useRef<HTMLCanvasElement | null>(null);
+  const waveRef = useRef<HTMLCanvasElement | null>(null);
   const listenGenRef = useRef(0);
-
-  const decodeRef = useRef({
-    state: "waiting" as "waiting" | "header" | "data",
-    syncAcc: 0,
-    header: [] as number[],
-    headerArmed: false,
-    headerArmedCount: 0,
-    pixAcc: 0,
-    width: 0,
-    height: 0,
-    cs: 0,
-    row: 0,
-    col: 0,
-    syncInDataAcc: 0,
-    received: 0,
-    startAt: 0,
-    lastTick: 0,
-    slotVotes: [] as number[],
-    lastDataAt: 0,
-    lastProgressAt: 0,
-  });
-  const currentDataRef = useRef<Uint8Array>(new Uint8Array(32 * 32));
   const listeningRef = useRef(false);
+  const levelSmoothRef = useRef(0);
+  const waveHistoryRef = useRef<number[]>([]);
+  // received image buffer
+  const rxRef = useRef<{ w: number; h: number; data: Uint8Array; cs: number; col: number; row: number }>({ w: 0, h: 0, data: new Uint8Array(0), cs: 0, col: 0, row: 0 });
 
-  // Draw an image as soundwave bars (one vertical bar per pixel, per row raster).
-  const drawAsSoundwave = useCallback((canvas: HTMLCanvasElement | null, w: number, h: number, data: Uint8Array) => {
+  // Decoder state machine (shared between interval ticks)
+  const decRef = useRef({
+    state: "waiting" as "waiting" | "leader" | "vis" | "header" | "data" | "finished",
+    stateStart: 0,
+    lastDominant: 0,
+    runStart: 0,
+    visBits: [] as number[],
+    nextSampleAt: 0,
+    headerBits: [] as number[],
+    headerBytes: [] as number[],
+    curByte: 0, curByteBits: 0,
+    curPixel: 0, curPixelBits: 0,
+    firstPixelsAt: 0,
+  });
+
+  // ---------- shared drawing ----------
+  const drawGray = useCallback((canvas: HTMLCanvasElement | null, w: number, h: number, data: Uint8Array, limit?: number) => {
     if (!canvas) return;
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
-    const W = canvas.width;
-    const H = canvas.height;
-    ctx.fillStyle = "#000";
-    ctx.fillRect(0, 0, W, H);
-    const cellW = W / w;
-    const cellH = H / h;
-    ctx.strokeStyle = "rgba(255,255,255,0.12)";
-    ctx.lineWidth = 1;
-    for (let y = 0; y < h; y++) {
-      const cy = (y + 0.5) * cellH;
-      ctx.beginPath();
-      ctx.moveTo(0, cy);
-      ctx.lineTo(W, cy);
-      ctx.stroke();
-    }
-    ctx.fillStyle = "#fff";
-    for (let i = 0; i < data.length; i++) {
-      const x = i % w;
-      const y = Math.floor(i / w);
-      const amp = data[i] / 15;
-      const cy = (y + 0.5) * cellH;
-      const bh = Math.max(2, amp * (cellH - 2));
-      const bx = x * cellW + cellW / 2 - Math.max(1, cellW * 0.2);
-      ctx.fillRect(bx, cy - bh / 2, Math.max(2, cellW * 0.4), bh);
+    const W = canvas.width, H = canvas.height;
+    ctx.fillStyle = "#000"; ctx.fillRect(0, 0, W, H);
+    if (!w || !h) return;
+    const cellW = W / w, cellH = H / h;
+    const n = limit ?? data.length;
+    for (let i = 0; i < n && i < data.length; i++) {
+      const x = i % w, y = Math.floor(i / w);
+      const v = Math.round((data[i] / 15) * 255);
+      ctx.fillStyle = `rgb(${v},${v},${v})`;
+      ctx.fillRect(x * cellW, y * cellH, Math.ceil(cellW), Math.ceil(cellH));
     }
   }, []);
 
-  useEffect(() => {
+  // Draw one column of received pixels (live column wipe)
+  const drawColumn = useCallback((canvas: HTMLCanvasElement | null) => {
+    const rx = rxRef.current;
+    if (!canvas || !rx.w) return;
+    drawGray(canvas, rx.w, rx.h, rx.data);
+  }, [drawGray]);
+
+  // ---------- sender ----------
+  const stopSend = useCallback(() => {
+    if (sendTimerRef.current) { clearInterval(sendTimerRef.current); sendTimerRef.current = null; }
+    try { sendNodesRef.current?.osc.stop(); } catch { /* already stopped */ }
+    try { void sendNodesRef.current?.gain.gain.setTargetAtTime(0, sendCtxRef.current?.currentTime ?? 0, 0.01); } catch { /* noop */ }
+    sendNodesRef.current = null;
+    setStatus((s) => (s === "playing" ? "idle" : s));
+    setStatusText("Stopped.");
+  }, []);
+
+  const playSend = useCallback(() => {
     if (!pixels) return;
-    drawAsSoundwave(soundwaveRef.current, pixels.width, pixels.height, pixels.data);
-  }, [pixels, drawAsSoundwave, screen]);
-
-  const drawLive = useCallback(
-    (w: number, h: number, data: Uint8Array) => {
-      drawAsSoundwave(canvasRef.current, w, h, data);
-    },
-    [drawAsSoundwave]
-  );
-
-  const drawLevels = useCallback((freq: Uint8Array | null, binHz: number) => {
-    const c = levelsRef.current;
-    if (!c) return;
-    const ctx = c.getContext("2d");
-    if (!ctx) return;
-    const W = c.width;
-    const H = c.height;
-    ctx.fillStyle = "#000";
-    ctx.fillRect(0, 0, W, H);
-    const n = CANDIDATE_FREQS.length;
-    const slot = W / n;
-    for (let i = 0; i < n; i++) {
-      let v = 0;
-      if (freq) {
-        const bin = Math.round(CANDIDATE_FREQS[i] / binHz);
-        v = Math.max(
-          freq[Math.max(0, bin - 1)] || 0,
-          freq[bin] || 0,
-          freq[Math.min(freq.length - 1, bin + 1)] || 0
-        );
-      }
-      const h = Math.max(2, (v / 255) * (H - 16));
-      const bw = Math.max(3, slot * 0.55);
-      const bx = i * slot + (slot - bw) / 2;
-      const isSync = i === n - 1;
-      ctx.fillStyle = isSync ? "#fff" : "rgba(255,255,255,0.92)";
-      ctx.fillRect(bx, H - 6 - h, bw, h);
+    stopSend();
+    const ctx = sendCtxRef.current ?? newAudioContext();
+    sendCtxRef.current = ctx;
+    void ctx.resume().catch(() => undefined);
+    const events = buildSSTVSequence(pixels.width, pixels.height, pixels.data);
+    const total = sequenceDurationMs(events);
+    sendTotalRef.current = total;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    gain.gain.value = 0;
+    osc.type = "sine";
+    osc.frequency.value = events[0]?.freq ?? 1900;
+    osc.connect(gain); gain.connect(ctx.destination);
+    const t0 = ctx.currentTime + 0.08;
+    gain.gain.setValueAtTime(0.0, t0);
+    gain.gain.linearRampToValueAtTime(0.35, t0 + 0.03);
+    let acc = 0;
+    for (const e of events) {
+      osc.frequency.setValueAtTime(e.freq, t0 + acc / 1000);
+      acc += e.durationMs;
     }
+    gain.gain.setValueAtTime(0.35, t0 + acc / 1000 - 0.03);
+    gain.gain.linearRampToValueAtTime(0.0, t0 + acc / 1000);
+    osc.start(t0); osc.stop(t0 + acc / 1000 + 0.05);
+    sendNodesRef.current = { osc, gain };
+    sendStartRef.current = Date.now();
+    setStatus("playing");
+    setStatusText("SSTV transmitting — hold the other phone still, volume up.");
+    // live soundwave preview as it plays
+    const wave = waveRef.current;
+    const wctx = wave?.getContext("2d");
+    const W = wave?.width ?? 0, H = wave?.height ?? 0;
+    const sampleEvery = 24; // ms per x pixel
+    const timer = window.setInterval(() => {
+      const el = Date.now() - sendStartRef.current;
+      setProgress(Math.min(1, el / total));
+      setElapsed(`${(el / 1000).toFixed(1)}s / ${(total / 1000).toFixed(1)}s`);
+      if (wctx && wave) {
+        wctx.fillStyle = "#000"; wctx.fillRect(0, 0, W, H);
+        wctx.strokeStyle = "rgba(255,255,255,.12)"; wctx.beginPath();
+        wctx.moveTo(0, H / 2); wctx.lineTo(W, H / 2); wctx.stroke();
+        let a = 0; wctx.fillStyle = "#fff";
+        for (const e of events) {
+          if (a > el) break;
+          const x = (a / sampleEvery);
+          const y = H / 2 - ((e.freq - 1500) / 1200) * (H * 0.42);
+          wctx.fillRect(x, y - 1, Math.max(1, e.durationMs / sampleEvery), 2.5);
+          a += e.durationMs;
+        }
+      }
+      if (el >= total + 100) {
+        if (sendTimerRef.current) clearInterval(sendTimerRef.current);
+        sendTimerRef.current = null;
+        setStatus("done"); setProgress(1);
+        setStatusText("Transmission done. Play it again if the other phone missed it.");
+      }
+    }, 50);
+    sendTimerRef.current = timer;
+  }, [pixels, stopSend]);
+
+  // sender pixel preview / soundwave
+  useEffect(() => {
+    if (screen !== "send") return;
+    if (pixels) drawGray(canvasRef.current, pixels.width, pixels.height, pixels.data);
+  }, [screen, pixels, drawGray]);
+
+  // ---------- receiver ----------
+  const stopListen = useCallback(() => {
+    listeningRef.current = false;
+    if (listenTimerRef.current) { clearInterval(listenTimerRef.current); listenTimerRef.current = null; }
+    listenStreamRef.current?.getTracks().forEach((t) => t.stop());
+    listenStreamRef.current = null;
+    closeOrb();
+    setStatus((s) => (s === "listening" || s === "leader" || s === "vis" || s === "header" || s === "data" ? "idle" : s));
   }, []);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  function closeOrb() { /* orb redrawn by loop */ }
 
-  // Orb + live levels: static when idle, driven ONLY by real mic data when listening.
-  const drawOrbAndLevels = useCallback(() => {
-    const c = orbRef.current;
-    if (!c) return;
-    const ctx = c.getContext("2d");
-    if (!ctx) return;
-    const W = c.width;
-    const H = c.height;
-    const cx = W / 2;
-    const cy = H / 2;
-    ctx.fillStyle = "#000";
-    ctx.fillRect(0, 0, W, H);
+  const resetRx = useCallback(() => {
+    rxRef.current = { w: 0, h: 0, data: new Uint8Array(0), cs: 0, col: 0, row: 0 };
+    waveHistoryRef.current = [];
+    decRef.current = {
+      state: "waiting", stateStart: 0, lastDominant: 0, runStart: 0,
+      visBits: [], nextSampleAt: 0, headerBits: [], headerBytes: [],
+      curByte: 0, curByteBits: 0, curPixel: 0, curPixelBits: 0, firstPixelsAt: 0,
+    };
+    drawGray(canvasRef.current, 0, 0, new Uint8Array(0));
+    const wctx = waveRef.current?.getContext("2d");
+    if (wctx && waveRef.current) { wctx.fillStyle = "#000"; wctx.fillRect(0, 0, waveRef.current.width, waveRef.current.height); }
+    setRxLabel("");
+  }, [drawGray]);
 
-    const analyser = listenAnalyserRef.current;
-    if (!analyser || !listeningRef.current) {
-      ctx.strokeStyle = "rgba(255,255,255,0.85)";
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.arc(cx, cy, 64, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.fillStyle = "rgba(255,255,255,0.25)";
-      ctx.beginPath();
-      ctx.arc(cx, cy, 12, 0, Math.PI * 2);
-      ctx.fill();
-      drawLevels(null, 1);
+  const startListen = useCallback(async () => {
+    stopListen();
+    resetRx();
+    const gen = ++listenGenRef.current;
+    setStatus("listening");
+    setStatusText("Requesting microphone…");
+    let stream: MediaStream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+      });
+    } catch {
+      setStatus("error");
+      setStatusText("Mic blocked — allow microphone access, then press Start listening again.");
       return;
     }
+    if (gen !== listenGenRef.current) { stream.getTracks().forEach((t) => t.stop()); return; }
+    const ctx = newAudioContext();
+    listenCtxRef.current = ctx;
+    void ctx.resume().catch(() => undefined);
+    const src = ctx.createMediaStreamSource(stream);
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 2048;
+    analyser.smoothingTimeConstant = 0;
+    src.connect(analyser);
+    listenStreamRef.current = stream;
+    listenAnalyserRef.current = analyser;
+    listeningRef.current = true;
+    setStatusText("Listening — hold the sender phone near this one, volume up, quiet room.");
 
-    const freq = new Uint8Array(analyser.frequencyBinCount);
-    analyser.getByteFrequencyData(freq as any);
-    const time = new Float32Array(analyser.fftSize);
-    analyser.getFloatTimeDomainData(time as any);
-    let sum = 0;
-    for (let i = 0; i < time.length; i++) sum += time[i] * time[i];
-    const rms = Math.sqrt(sum / time.length);
-    const amp = Math.min(1, rms * 8);
+    const buf = new Float32Array(analyser.fftSize);
+    const WINDOW = 288; // ~6ms at 48kHz: one SSTV data bit
+    const hist = new Float32Array(WINDOW);
+    let lastT = performance.now();
 
-    const binHz = analyser.context.sampleRate / analyser.fftSize;
-    let best = -1;
-    let bestVal = 0;
-    for (let i = 0; i < CANDIDATE_FREQS.length; i++) {
-      const bin = Math.round(CANDIDATE_FREQS[i] / binHz);
-      const v = Math.max(freq[Math.max(0, bin - 1)] || 0, freq[bin] || 0, freq[Math.min(freq.length - 1, bin + 1)] || 0);
-      if (v > bestVal) { bestVal = v; best = i; }
-    }
-    const levelNorm = best >= 0 && best < 16 ? best / 15 : best === 16 ? 1 : 0;
-    const hasTone = bestVal > 12;
-
-    ctx.strokeStyle = "rgba(255,255,255,0.9)";
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.arc(cx, cy, 52 + amp * 34, 0, Math.PI * 2);
-    ctx.stroke();
-
-    ctx.fillStyle = hasTone ? "#fff" : "rgba(255,255,255,0.3)";
-    ctx.beginPath();
-    ctx.arc(cx, cy, 8 + (hasTone ? levelNorm * 20 : 0), 0, Math.PI * 2);
-    ctx.fill();
-
-    drawLevels(freq, binHz);
-  }, [drawLevels]);
-
-  useEffect(() => {
-    if (screen !== "listen") return;
-    drawOrbAndLevels();
-    const loop = () => {
-      drawOrbAndLevels();
-      orbRafRef.current = requestAnimationFrame(loop);
+    const tick = () => {
+      if (!listeningRef.current || gen !== listenGenRef.current) return;
+      analyser.getFloatTimeDomainData(buf);
+      // rolling window (last WINDOW samples)
+      hist.set(buf.subarray(buf.length - WINDOW));
+      // RMS level
+      let sum = 0;
+      for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
+      const rms = Math.sqrt(sum / buf.length);
+      levelSmoothRef.current = levelSmoothRef.current * 0.7 + rms * 0.3;
+      drawOrbOrb();
+      drawLevels();
+      // soundwave history (dominant freq mapped to y, one point per tick)
+      const mags = CANDIDATE_FREQS.map((f) => goertzel(hist, f, ctx.sampleRate));
+      let dom = CANDIDATE_FREQS[0], best = -1;
+      for (let i = 0; i < CANDIDATE_FREQS.length; i++) {
+        if (mags[i] > best) { best = mags[i]; dom = CANDIDATE_FREQS[i]; }
+      }
+      waveHistoryRef.current.push(dom);
+      if (waveHistoryRef.current.length > 900) waveHistoryRef.current.shift();
+      drawWave();
+      stepDecoder(dom, rms);
+      lastT = performance.now();
+      void lastT;
     };
-    loop();
-    return () => cancelAnimationFrame(orbRafRef.current);
-  }, [screen, drawOrbAndLevels]);
+    const timer = window.setInterval(tick, 4);
+    listenTimerRef.current = timer;
+    void timer;
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stopListen, resetRx]);
 
-  const onFile = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const url = URL.createObjectURL(file);
-    setImgURL(url);
+  function drawOrbOrb() {
+    const c = orbRef.current; if (!c) return;
+    const ctx = c.getContext("2d"); if (!ctx) return;
+    const W = c.width, H = c.height;
+    ctx.clearRect(0, 0, W, H);
+    const cx = W / 2, cy = H / 2;
+    const base = Math.min(W, H) * 0.30;
+    const lvl = Math.min(1, levelSmoothRef.current * 6);
+    const r = base * (1 + lvl * 0.55);
+    // clean orb only: thin silver rim, empty black center
+    ctx.beginPath();
+    ctx.arc(cx, cy, r, 0, Math.PI * 2);
+    ctx.strokeStyle = `rgba(230,230,235,${0.35 + lvl * 0.6})`;
+    ctx.lineWidth = 1.4;
+    ctx.stroke();
+    // faint inner echo at higher levels
+    ctx.beginPath();
+    ctx.arc(cx, cy, r * (0.72 + lvl * 0.1), 0, Math.PI * 2);
+    ctx.strokeStyle = `rgba(255,255,255,${lvl * 0.18})`;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  }
+  function drawLevels() {
+    const c = levelsRef.current; if (!c) return;
+    const ctx = c.getContext("2d"); if (!ctx) return;
+    const W = c.width, H = c.height;
+    ctx.fillStyle = "#000"; ctx.fillRect(0, 0, W, H);
+    const lvl = Math.min(1, levelSmoothRef.current * 8);
+    const bars = 36, bw = W / bars;
+    for (let i = 0; i < bars; i++) {
+      const target = lvl * (1 - (i / bars) * 0.35);
+      const h = target * H;
+      ctx.fillStyle = i / bars < lvl ? "#fff" : "#2a2a2c";
+      ctx.fillRect(i * bw + 1, H - h, bw - 2, h);
+    }
+  }
+  function drawWave() {
+    const c = waveRef.current; if (!c) return;
+    const ctx = c.getContext("2d"); if (!ctx) return;
+    const W = c.width, H = c.height;
+    ctx.fillStyle = "#000"; ctx.fillRect(0, 0, W, H);
+    ctx.strokeStyle = "rgba(255,255,255,.12)"; ctx.beginPath();
+    ctx.moveTo(0, H / 2); ctx.lineTo(W, H / 2); ctx.stroke();
+    const hist = waveHistoryRef.current;
+    if (!hist.length) return;
+    const step = Math.max(2, Math.floor(W / 220));
+    ctx.fillStyle = "#fff";
+    for (let i = 0; i < hist.length; i += 2) {
+      const x = (i / hist.length) * W;
+      const f = hist[i];
+      const y = H / 2 - ((f - 1500) / 1000) * (H * 0.4);
+      ctx.fillRect(x, y - 1, step, 2);
+    }
+  }
+
+  function stepDecoder(dom: number, rms: number) {
+    const d = decRef.current;
+    const now = performance.now();
+    const loud = rms > 0.008;
+    // dominant runs
+    if (dom !== d.lastDominant) { d.lastDominant = dom; d.runStart = now; }
+    const runMs = now - d.runStart;
+
+    if (d.state === "waiting" || d.state === "leader") {
+      if (dom === FVIS && runMs > 120 && loud) {
+        d.state = "vis"; d.stateStart = now; d.visBits = []; d.nextSampleAt = now + VIS_BIT_MS / 2;
+        setStatus("leader"); setStatusText("Leader found — reading SSTV header (VIS 40 · Robot36)…");
+      }
+      return;
+    }
+    if (d.state === "vis") {
+      if (now >= d.nextSampleAt) {
+        d.visBits.push(dom === F1 ? 1 : 0);
+        d.nextSampleAt += VIS_BIT_MS;
+        if (d.visBits.length >= 10) {
+          // validate: start bit 0, stop bit 1
+          if (d.visBits[0] === 0 && d.visBits[9] === 1) {
+            d.state = "header"; d.headerBits = []; d.headerBytes = [];
+            d.curByte = 0; d.curByteBits = 0; d.nextSampleAt = now + BIT_MS / 2;
+            setStatus("header"); setStatusText("VIS ok — reading size + checksum…");
+          } else {
+            d.state = "waiting";
+            setStatus("listening"); setStatusText("Header error — listening again…");
+          }
+        }
+      }
+      return;
+    }
+    if (d.state === "header") {
+      if (now >= d.nextSampleAt) {
+        d.nextSampleAt += BIT_MS;
+        const bit = dom === F1 ? 1 : 0;
+        d.curByte = (d.curByte << 1) | bit; d.curByteBits++;
+        if (d.curByteBits === 8) {
+          d.headerBytes.push(d.curByte);
+          d.curByte = 0; d.curByteBits = 0;
+          if (d.headerBytes.length === 3) {
+            const [w, h, cs] = d.headerBytes;
+            if (w >= 8 && w <= MAX_WIDTH && h >= 4 && h <= MAX_WIDTH) {
+              rxRef.current = { w, h, data: new Uint8Array(w * h), cs, col: 0, row: 0 };
+              d.state = "data"; d.curPixel = 0; d.curPixelBits = 0;
+              setStatus("data"); setStatusText(`Receiving ${w}×${h} — columns drawing live…`);
+              setRxLabel(`${w}×${h} SSTV · VIS 40`);
+            } else {
+              d.state = "waiting";
+              setStatus("listening"); setStatusText("Header error — listening again…");
+            }
+          }
+        }
+      }
+      return;
+    }
+    if (d.state === "data") {
+      const rx = rxRef.current;
+      // end of stream?
+      if (dom === FEOC && runMs > 120) {
+        d.state = "finished";
+        const ok = checksum(rx.data) === rx.cs;
+        setStatus("done");
+        setStatusText(ok ? "Done ✓ checksum ok — image reconstructed." : "Done — checksum mismatch; play again closer/quiet.");
+        drawColumn(canvasRef.current);
+        return;
+      }
+      // column sync
+      if (dom === FSYNC && runMs > 5) {
+        if (rx.row === 0 && d.nextSampleAt === 0) {
+          // entered new column: align bit clock to end of sync run
+        }
+        // when sync run ends, start pixels
+        if (d.state === "data" && rx.row === 0 && d.curPixelBits === 0 && d.nextSampleAt === 0) {
+          d.nextSampleAt = now + runMs + BIT_MS / 2;
+        }
+        return;
+      }
+      // pixel bits
+      if (d.nextSampleAt === 0) d.nextSampleAt = now + BIT_MS / 2;
+      if (now >= d.nextSampleAt && dom !== FSYNC) {
+        d.nextSampleAt += BIT_MS;
+        const bit = dom === F1 ? 1 : 0;
+        d.curPixel = (d.curPixel << 1) | bit; d.curPixelBits++;
+        if (d.curPixelBits === BITS_PER_PIXEL) {
+          if (rx.col < rx.w) {
+            rx.data[rx.row * rx.w + rx.col] = d.curPixel & 15;
+            if (!d.firstPixelsAt) { d.firstPixelsAt = now; }
+            // live: paint this column
+            drawColumn(canvasRef.current);
+          }
+          rx.row++;
+          d.curPixel = 0; d.curPixelBits = 0;
+          if (rx.row >= rx.h) {
+            rx.col++; rx.row = 0; d.nextSampleAt = 0; // wait for next sync
+          }
+        }
+      }
+      // safety: if we stalled waiting for sync but stream continues, reset clock
+      if (d.nextSampleAt === 0 && !(dom === FSYNC)) d.nextSampleAt = now + BIT_MS / 2;
+      return;
+    }
+    if (d.state === "finished") {
+      return;
+    }
+    void DEFAULT_WIDTH;
+  }
+
+  // ---------- image handling ----------
+  const onFile = useCallback((f: File | undefined) => {
+    if (!f) return;
+    const url = URL.createObjectURL(f);
     const img = new Image();
     img.onload = () => {
-      const w = DEFAULT_WIDTH;
-      const h = Math.max(1, Math.min(32, Math.round(img.height * (w / img.width))));
-      const canvas = document.createElement("canvas");
-      canvas.width = w; canvas.height = h;
-      const ctx = canvas.getContext("2d", { willReadFrequently: true });
-      if (!ctx) return;
-      ctx.fillStyle = "#000"; ctx.fillRect(0, 0, w, h);
-      ctx.drawImage(img, 0, 0, w, h);
-      const imageData = ctx.getImageData(0, 0, w, h);
+      const targetW = DEFAULT_WIDTH;
+      const scale = targetW / img.width;
+      const w = Math.max(8, Math.round(img.width * scale));
+      const h = Math.max(4, Math.min(MAX_WIDTH, Math.round(img.height * scale)));
+      const c = document.createElement("canvas");
+      c.width = w; c.height = h;
+      const g = c.getContext("2d")!;
+      g.drawImage(img, 0, 0, w, h);
+      const d = g.getImageData(0, 0, w, h).data;
       const data = new Uint8Array(w * h);
       for (let i = 0; i < w * h; i++) {
-        const lum = 0.299 * imageData.data[i * 4] + 0.587 * imageData.data[i * 4 + 1] + 0.114 * imageData.data[i * 4 + 2];
-        data[i] = Math.round((lum / 255) * 15);
+        const lum = 0.299 * d[i * 4] + 0.587 * d[i * 4 + 1] + 0.114 * d[i * 4 + 2];
+        data[i] = Math.round((lum / 255) * 15) & 15;
       }
+      setImgURL(url);
       setPixels({ width: w, height: h, data });
-      setStatusText(`Ready — ${w}×${h}`);
+      setProgress(0); setElapsed("");
+      setStatusText(`${w}×${h} · SSTV Robot36 mono · 16 gray levels`);
     };
     img.src = url;
   }, []);
 
-  const stopSend = useCallback(() => {
-    if (sendTimerRef.current) { clearTimeout(sendTimerRef.current); sendTimerRef.current = null; }
-    if (sendNodesRef.current) { try { sendNodesRef.current.osc.stop(); } catch {} sendNodesRef.current = null; }
-    if (sendCtxRef.current) { void sendCtxRef.current.close().catch(() => {}); sendCtxRef.current = null; }
-    setStatus("idle");
-    setStatusText("Stopped.");
-  }, []);
+  useEffect(() => () => { stopSend(); stopListen(); }, [stopSend, stopListen]);
 
-  const playSound = useCallback(() => {
-    if (!pixels) return;
-    stopSend();
-    const ctx = newAudioContext();
-    void ctx.resume().catch(() => {});
-    sendCtxRef.current = ctx;
-    const events = buildToneSequence(pixels.width, pixels.height, pixels.data);
-    const totalMs = sequenceDurationMs(events);
-
-    // Precise scheduling on the audio clock (setTimeout drift broke the old receiver)
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = "sine";
-    osc.connect(gain).connect(ctx.destination);
-    const base = ctx.currentTime + 0.06;
-    let offset = 0;
-    for (const ev of events) {
-      osc.frequency.setValueAtTime(ev.freq, base + offset / 1000);
-      offset += ev.durationMs;
-    }
-    gain.gain.setValueAtTime(0.0001, base);
-    gain.gain.exponentialRampToValueAtTime(0.26, base + 0.004);
-    gain.gain.setValueAtTime(0.26, base + totalMs / 1000 - 0.005);
-    gain.gain.exponentialRampToValueAtTime(0.0001, base + totalMs / 1000);
-    osc.start(base);
-    osc.stop(base + totalMs / 1000 + 0.05);
-    sendNodesRef.current = { osc, gain };
-    sendStartRef.current = performance.now();
-    setStatus("playing");
-    setStatusText(`Playing… ${(totalMs / 1000).toFixed(1)}s`);
-    const started = performance.now();
-    sendTimerRef.current = window.setTimeout(() => {
-      const dt = performance.now() - started;
-      setElapsed(`Sent in ${(dt / 1000).toFixed(2)}s`);
-      setStatus("idle");
-      setStatusText("Done.");
-      if (sendNodesRef.current) { try { sendNodesRef.current.osc.stop(); } catch {} sendNodesRef.current = null; }
-    }, totalMs + 120);
-  }, [pixels, stopSend]);
-
-  const stopListen = useCallback(() => {
-    listenGenRef.current++;
-    listeningRef.current = false;
-    if (listenTimerRef.current) { clearInterval(listenTimerRef.current); listenTimerRef.current = null; }
-    if (listenStreamRef.current) { listenStreamRef.current.getTracks().forEach((t) => t.stop()); listenStreamRef.current = null; }
-    if (listenCtxRef.current) { void listenCtxRef.current.close().catch(() => {}); listenCtxRef.current = null; }
-    listenAnalyserRef.current = null;
-    setStatus("idle");
-    setStatusText("Stopped listening.");
-  }, []);
-
-  const backToStart = useCallback(() => {
-    stopSend(); stopListen(); setScreen("start"); setStatusText("Choose Sender or Receiver.");
-  }, [stopSend, stopListen]);
-
-  const startListen = useCallback(async () => {
-    stopListen();
-    const gen = listenGenRef.current;
-    setStatus("listening"); setStatusText("Listening… starting mic…"); setProgress(0); setElapsed("");
-    const d = decodeRef.current;
-    d.state = "waiting"; d.syncAcc = 0; d.header = []; d.headerArmed = false; d.headerArmedCount = 0; d.pixAcc = 0;
-    d.width = 0; d.height = 0; d.cs = 0; d.row = 0; d.col = 0; d.syncInDataAcc = 0;
-    d.received = 0; d.startAt = 0; d.lastTick = performance.now(); d.slotVotes = []; d.lastDataAt = 0; d.lastProgressAt = 0;
-    currentDataRef.current = new Uint8Array(32 * 32);
-    requestAnimationFrame(() => drawLive(32, 32, new Uint8Array(32 * 32)));
-    try {
-      const md = navigator.mediaDevices;
-      if (!md || !md.getUserMedia) {
-        setStatus("error");
-        setStatusText("Mic not available here — needs HTTPS in Safari/Chrome.");
-        return;
-      }
-      const stream = await md.getUserMedia({
-        audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
-      });
-      if (listenGenRef.current !== gen) {
-        stream.getTracks().forEach((t) => t.stop());
-        return;
-      }
-      listenStreamRef.current = stream;
-      const ctx = newAudioContext();
-      void ctx.resume().catch(() => {});
-      if (listenGenRef.current !== gen) {
-        stream.getTracks().forEach((t) => t.stop());
-        void ctx.close().catch(() => {});
-        return;
-      }
-      listenCtxRef.current = ctx;
-      const src = ctx.createMediaStreamSource(stream);
-      const analyser = ctx.createAnalyser();
-      analyser.fftSize = 1024;
-      analyser.smoothingTimeConstant = 0.15;
-      src.connect(analyser);
-      listenAnalyserRef.current = analyser;
-      listeningRef.current = true;
-      setStatusText("Listening… play the sound now.");
-      d.lastTick = performance.now();
-
-      const freqData = new Uint8Array(analyser.frequencyBinCount);
-      const timeData = new Float32Array(analyser.fftSize);
-
-      const mostCommon = (votes: number[]): number | null => {
-        if (!votes.length) return null;
-        // Middle-window vote: ignore first+last tick (FFT transition edges) so an
-        // 8ms phase lag cannot flip the slot to the previous tone. With 5 ticks/slot
-        // this votes on the stable middle 3 ticks — fixes header-as-sync and 1px shift.
-        const core = votes.length >= 4 ? votes.slice(1, votes.length - 1) : votes;
-        const counts = new Map<number, number>();
-        let bestVote: number | null = null;
-        let bestCount = 0;
-        for (const v of core) {
-          const c = (counts.get(v) || 0) + 1;
-          counts.set(v, c);
-          if (c > bestCount) { bestCount = c; bestVote = v; }
-        }
-        return bestVote;
-      };
-
-      const finishData = (partial: boolean) => {
-        if (d.state !== "data") return;
-        const dt2 = (performance.now() - d.startAt) / 1000;
-        setElapsed(`Received in ${dt2.toFixed(2)}s`);
-        setStatus("done");
-        let cs = 0;
-        for (let i = 0; i < d.width * d.height; i++) cs = (cs + currentDataRef.current[i]) & 255;
-        const ok = cs === d.cs && !partial;
-        setStatusText(ok ? "Done" : "Done — mostly there.");
-        listeningRef.current = false;
-        if (listenTimerRef.current) { clearInterval(listenTimerRef.current); listenTimerRef.current = null; }
-        if (listenStreamRef.current) { listenStreamRef.current.getTracks().forEach((t) => t.stop()); listenStreamRef.current = null; }
-      };
-
-      listenTimerRef.current = window.setInterval(() => {
-        if (!listeningRef.current || !listenAnalyserRef.current) return;
-        analyser.getByteFrequencyData(freqData as any);
-        analyser.getFloatTimeDomainData(timeData as any);
-        let sum = 0;
-        for (let i = 0; i < timeData.length; i++) sum += timeData[i] * timeData[i];
-        const rms = Math.sqrt(sum / timeData.length);
-
-        const binHz = ctx.sampleRate / analyser.fftSize;
-        let bestIdx = -1;
-        let bestVal = 0;
-        for (let i = 0; i < CANDIDATE_FREQS.length; i++) {
-          const bin = Math.round(CANDIDATE_FREQS[i] / binHz);
-          const v = Math.max(
-            freqData[Math.max(0, bin - 1)] || 0,
-            freqData[bin] || 0,
-            freqData[Math.min(freqData.length - 1, bin + 1)] || 0
-          );
-          if (v > bestVal) { bestVal = v; bestIdx = i; }
-        }
-
-        const now = performance.now();
-        if (rms < 0.0008 || bestVal < 9 || bestIdx < 0) {
-          if (d.state === "waiting") d.syncAcc = 0;
-          if (d.state === "header" && d.headerArmed) d.headerArmedCount = 0;
-          if (d.state === "data" && d.received > 0 && now - d.lastDataAt > 2600) finishData(true);
-          d.lastTick = now;
-          return;
-        }
-
-        let dt = now - d.lastTick;
-        if (dt < 0) dt = 0;
-        if (dt > 80) dt = 80;
-        d.lastTick = now;
-        const freq = CANDIDATE_FREQS[bestIdx];
-        const sync = isSyncFreq(freq) || bestIdx === 16;
-
-        if (d.state === "waiting") {
-          if (sync) {
-            d.syncAcc += dt;
-            if (d.syncAcc >= SYNC_DETECT_MS) {
-              d.state = "header"; d.header = []; d.headerArmed = false; d.headerArmedCount = 0; d.pixAcc = 0; d.slotVotes = []; d.syncAcc = 0;
-              setStatus("sync"); setStatusText("Sync received — reading header…");
-            }
-          } else {
-            d.syncAcc = Math.max(0, d.syncAcc - dt * 2);
-          }
-          return;
-        }
-
-        if (d.state === "header") {
-          if (!d.headerArmed) {
-            if (!sync) {
-              d.headerArmedCount++;
-              if (d.headerArmedCount >= 2) { d.headerArmed = true; d.pixAcc = 8; d.slotVotes = []; }
-            } else d.headerArmedCount = 0;
-            return;
-          }
-          d.slotVotes.push(bestIdx);
-          d.pixAcc += dt;
-          while (d.pixAcc >= PIXEL_MS) {
-            d.pixAcc -= PIXEL_MS;
-            const votes = d.slotVotes.splice(0);
-            const majority = votes.length ? mostCommon(votes) : bestIdx;
-            if (majority === null) continue;
-            if (majority === 16) {
-              d.state = "waiting"; d.syncAcc = 0; d.header = []; d.headerArmed = false; d.headerArmedCount = 0; d.pixAcc = 0; d.slotVotes = [];
-              setStatus("listening"); setStatusText("Header missed — still listening, play again.");
-              return;
-            }
-            d.header.push(majority);
-            if (d.header.length >= 6) {
-              const parsed = parseHeaderNibbles(d.header.slice(0, 6));
-              if (parsed) {
-                d.width = parsed.width; d.height = parsed.height; d.cs = parsed.checksum;
-                d.state = "data"; d.row = 0; d.col = 0; d.syncInDataAcc = 0;
-                d.pixAcc = 8; d.slotVotes = []; d.received = 0; d.startAt = performance.now(); d.lastDataAt = performance.now();
-                currentDataRef.current = new Uint8Array(d.width * d.height);
-                drawLive(d.width, d.height, currentDataRef.current);
-                setStatus("receiving"); setStatusText(`Receiving ${d.width}×${d.height} — drawing live…`);
-                setProgress(0);
-              } else {
-                d.state = "waiting"; d.syncAcc = 0; d.header = []; d.headerArmed = false; d.headerArmedCount = 0; d.pixAcc = 0; d.slotVotes = [];
-                setStatus("listening"); setStatusText("Header missed — still listening, play again.");
-              }
-              break;
-            }
-          }
-          return;
-        }
-
-        if (d.state === "data") {
-          d.slotVotes.push(bestIdx);
-          d.pixAcc += dt;
-          while (d.pixAcc >= PIXEL_MS) {
-            d.pixAcc -= PIXEL_MS;
-            const votes = d.slotVotes.splice(0);
-            const majority = votes.length ? mostCommon(votes) : bestIdx;
-            if (majority === null) continue;
-            if (majority === 16) {
-              d.syncInDataAcc += PIXEL_MS;
-              if (d.syncInDataAcc >= SYNC_DETECT_MS) {
-                d.state = "header"; d.header = []; d.headerArmed = false; d.headerArmedCount = 0; d.pixAcc = 0; d.slotVotes = []; d.syncInDataAcc = 0;
-                setStatus("sync"); setStatusText("New sync — reading header…");
-                return;
-              }
-              continue;
-            }
-            d.syncInDataAcc = 0;
-            const lvl = majority;
-            const idxPix = d.row * d.width + d.col;
-            if (idxPix < currentDataRef.current.length) {
-              currentDataRef.current[idxPix] = lvl;
-              d.received++;
-              d.lastDataAt = performance.now();
-              drawLive(d.width, d.height, currentDataRef.current);
-              const total = d.width * d.height;
-              const pct = Math.min(100, Math.round((d.received / total) * 100));
-              const now2 = performance.now();
-              if (now2 - d.lastProgressAt > 120 || d.received >= total) {
-                setProgress(pct);
-                d.lastProgressAt = now2;
-                setStatusText(`Receiving… ${d.received}/${total}`);
-              }
-              d.col++;
-              if (d.col >= d.width) { d.col = 0; d.row++; }
-              if (d.received >= total) {
-                finishData(false);
-                return;
-              }
-            }
-          }
-        }
-      }, 5);
-    } catch (err: any) {
-      if (listenGenRef.current !== gen) return;
-      setStatus("error");
-      setStatusText(err?.name === "NotAllowedError" ? "Mic blocked — allow microphone to listen." : `Mic error: ${err?.message || "unavailable"}`);
-    }
-  }, [stopListen, drawLive]);
+  const goStart = () => { stopSend(); stopListen(); setScreen("start"); setStatus("idle"); setStatusText("Choose Sender or Receiver."); };
 
   return (
     <div className="wrap">
       <header>
-        <div>
-          <h1>PixEcho</h1>
-          {screen === "start" && <div className="sub">Picture → sound → picture.</div>}
-        </div>
+        <div className="eyebrow">PixEcho</div>
+        <h1>Picture to<br />sound to picture.</h1>
+        <p className="sub">Two phones. One shows an image. The other draws it live from the tones.</p>
       </header>
 
       {screen === "start" && (
-        <div className="startGrid">
-          <button className="choice" onClick={() => { setScreen("send"); setStatusText("Add an image to send."); }}>
-            <span className="index">01 — Send</span>
-            <span className="row"><b>Sender</b><ArrowRightIcon /></span>
-            <small>Upload an image and play it as soundwaves.</small>
-          </button>
-          <button className="choice" onClick={() => { setScreen("listen"); setStatusText("Tap Start listening, then play sound nearby."); }}>
-            <span className="index">02 — Receive</span>
-            <span className="row"><b>Receiver</b><ArrowRightIcon /></span>
-            <small>Listen and watch the picture draw itself, live.</small>
-          </button>
-        </div>
+        <>
+          <div className="startGrid">
+            <button className="choice" onClick={() => { setScreen("send"); setStatusText("Upload an image to encode as SSTV."); }}>
+              <span className="index">01 — Send</span>
+              <span className="row"><b>Sender</b><ArrowRightIcon /></span>
+              <small>Upload an image. We turn each pixel into SSTV tones — Robot36, 1100/1500 Hz data, 1200 Hz sync.</small>
+            </button>
+            <button className="choice" onClick={() => { setScreen("listen"); setStatusText("Open the receiver."); }}>
+              <span className="index">02 — Receive</span>
+              <span className="row"><b>Receiver</b><ArrowRightIcon /></span>
+              <small>Pure SSTV decoder. Point it at the sender phone and watch the image draw itself, column by column.</small>
+            </button>
+          </div>
+          <p className="center small">Standard SSTV tones · phone-slowed timing · quiet room, phones close, volume up.</p>
+        </>
       )}
 
       {screen === "send" && (
         <div className="card">
-          <button className="back" onClick={backToStart}>← Start</button>
-          {!imgURL ? (
-            <label className="big" htmlFor="file">
-              <ArrowUpIcon /><b>Add image</b><small>Upload or take a photo.<br/>It is turned into soundwaves.</small>
-            </label>
-          ) : (
-            <div className="preview"><img src={imgURL} alt="Chosen" /></div>
-          )}
-          <input id="file" type="file" accept="image/*" capture="environment" onChange={onFile} />
+          <button className="back" onClick={goStart}>← Back</button>
+          <label className="big">
+            <ArrowUpIcon />
+            <b>{pixels ? "Change image" : "Upload an image"}</b>
+            <small>JPG or PNG · we shrink it to a small frame so it can travel through the air</small>
+            <input type="file" accept="image/*" onChange={(e) => onFile(e.target.files?.[0])} />
+          </label>
           {pixels && (
-            <figure className="tinyWrap">
-              <canvas ref={soundwaveRef} width={640} height={400} className="soundwave" />
-              <figcaption>Your image, as soundwaves</figcaption>
-            </figure>
+            <>
+              <div className="tinyWrap">
+                <canvas ref={canvasRef} width={480} height={300} className="soundwave" />
+                <figcaption>Pixel preview · live soundwave below</figcaption>
+              </div>
+              <canvas ref={waveRef} width={480} height={120} className="soundwave" />
+              <div className="progress"><i style={{ width: `${Math.round(progress * 100)}%` }} /></div>
+              <div className="status playing"><span className="dot" /><span>{statusText}{elapsed ? ` · ${elapsed}` : ""}</span></div>
+              {status === "playing"
+                ? <button className="primary stop" onClick={stopSend}><StopIcon /> Stop</button>
+                : <button className="primary" onClick={playSend}><PlayIcon /> Play SSTV tones</button>}
+              <p className="note">Full frame takes about a minute at phone-safe speed. First columns appear on the other phone in the first few seconds.</p>
+            </>
           )}
-          <button className={`primary ${status === "playing" ? "stop" : ""}`} onClick={status === "playing" ? stopSend : playSound} disabled={!pixels}>
-            {status === "playing" ? <StopIcon /> : <PlayIcon />} {status === "playing" ? "Stop" : "Play sound"}
-          </button>
-          <div className={`status ${status === "playing" ? "playing" : ""}`}><span className="dot" />{statusText}{elapsed ? ` • ${elapsed}` : ""}</div>
-          <div className="note">Two phones face-to-face, quiet place, volume up. Drawing starts live, full picture ~20–25s.</div>
+          {!pixels && (
+            <div className="status"><span className="dot" /><span>{statusText}</span></div>
+          )}
+          <p className="note">Frequencies: 1100 Hz = 0 · 1500 Hz = 1 · 1200 Hz = sync/leader · 1900 Hz = VIS · 2300 Hz = end.</p>
         </div>
       )}
 
       {screen === "listen" && (
         <div className="card">
-          <button className="back" onClick={backToStart}>← Start</button>
-          <canvas ref={orbRef} className="orb" width={220} height={220} />
-          <figure className="tinyWrap">
-            <canvas ref={levelsRef} width={640} height={96} className="levels" />
-            <figcaption>Live soundwaves coming in</figcaption>
-          </figure>
-          <canvas ref={canvasRef} width={640} height={400} className="live" />
-          <div className="progress"><i style={{ width: `${progress}%` }} /></div>
-          <button className={`primary ${status === "listening" || status === "receiving" || status === "sync" ? "stop" : ""}`} onClick={status === "listening" || status === "receiving" || status === "sync" ? stopListen : startListen}>
-            {status === "listening" || status === "receiving" || status === "sync" ? <StopIcon /> : <SignalIcon />} {status === "listening" || status === "receiving" || status === "sync" ? "Stop" : "Start listening"}
-          </button>
-          <div className={`status ${status === "receiving" || status === "listening" ? "live" : status === "done" ? "done" : ""}`}><span className="dot" />{statusText}{elapsed ? ` • ${elapsed}` : ""}</div>
-          <p className="note">Drawing starts instantly after the beep — no wait. Keep phones close and still, quiet room. HTTPS required for mic.</p>
+          <button className="back" onClick={goStart}>← Back</button>
+          <canvas ref={orbRef} width={448} height={448} className="orb" />
+          <canvas ref={levelsRef} width={480} height={56} className="levels" />
+          <div className="status live"><span className="dot" /><span>{statusText}</span></div>
+          <div className="tinyWrap">
+            <canvas ref={canvasRef} width={480} height={320} className="soundwave" />
+            <figcaption>{rxLabel || "Received image — draws live"}</figcaption>
+          </div>
+          <canvas ref={waveRef} width={480} height={110} className="soundwave" />
+          <button className="primary stop" onClick={stopListen}><StopIcon /> Stop</button>
+          <button className="primary" onClick={() => void startListen()}><SignalIcon /> Start listening</button>
+          <button className="back" onClick={resetRx}>Reset picture</button>
+          <p className="note">Pure SSTV decoder: it reads the changing frequencies and rebuilds the image. Phones close, volume up, quiet room.</p>
         </div>
       )}
-      <p className="small center">PixEcho — no server. Mic only when you tap Start listening.</p>
     </div>
   );
 }

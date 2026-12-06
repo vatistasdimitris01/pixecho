@@ -1,40 +1,43 @@
 # PixEcho
 
-Picture → sound → picture. Live on two phones.
+Picture → sound → picture, live on two phones. Standard SSTV tones, decoded live.
 
-- Sender uploads an image. It is downscaled to **32px wide, grayscale, 16 levels** and played as 8ms tones (550–1800 Hz). A 2600 Hz sync tone starts and separates each row.
-- Receiver opens the app, taps **Start listening**, and the image draws **live, pixel by pixel** as the tones arrive. No waiting, no buffering.
+## Use it
 
-## Two-phone flow
+1. **Sender phone:** open [https://pixecho-sooty.vercel.app](https://pixecho-sooty.vercel.app) → Sender → upload an image → Play SSTV tones.
+2. **Receiver phone:** open the same link → Receiver → Start listening.
+3. Hold the phones close, volume up, quiet room. The image draws itself column by column.
 
-1. Open PixEcho on both phones (HTTPS needed for microphone).
-2. Phone A → **Sender** → Add image → **Play sound**.
-3. Phone B → **Receiver** → **Start listening** → hold phones face-to-face, quiet place, volume up.
-4. Image appears while the sound plays. Typical 32×32 = ~5–8 seconds at 8ms/pixel.
+Best in a quiet room at arm's length. Loud rooms, cases, or low volume will corrupt bits — press Play again if needed.
 
-## Why 32px?
+## Mode
 
-Sound is slow and noisy. 32px trades detail for speed and reliability. Bigger images would be slower and more error-prone between a speaker and a mic. This is intentional for live feel over final detail.
+- **VIS 40 · Robot36** header, leader + EOC, standard SSTV frequencies:
+  - 1100 Hz = data 0, 1500 Hz = data 1, 1200 Hz = sync/leader, 1900 Hz = VIS, 2300 Hz = end of transmission.
+- **PixEcho-Lite payload:** Robot36 normally carries color (Y/R-Y/B-Y); phones can't hold that through the air at FFT speed, so we send **Y-only monochrome, 16 gray levels, 4 bits/pixel**, ordered **column-major** so the receiver paints a live vertical wipe (first pixels in ~2 seconds).
+- After the VIS code the transmitter sends three data bytes — width, height, pixel checksum — as plain SSTV data bits. The receiver is a pure decoder: microphone → changing frequencies → pixels.
+- Timing is slowed vs broadcast SSTV (6 ms data bits vs ~0.47 ms) so a phone mic can separate each bit. The tones are standard SSTV; the timescale is phone-safe, so external ham decoders won't decode it without the same slowdown.
 
-## Limits, honestly
+## Timing (48×32 frame)
 
-- Background noise, distance, phone volume, and cheap speakers cause pixel errors. Quiet, close, still = cleaner.
-- Grayscale only, 16 levels.
-- iOS Safari may need a tap to unlock audio; microphone requires HTTPS and permission.
-- No server, no auth. Mic is only requested when you tap Start listening.
+- First column on the receiver: ~2 s after Play.
+- Full frame: ~40 s (pixel data ~37 s at 6 ms/bit).
 
-## Tech
+## How it works
 
-Vite + React + TypeScript. WebAudio oscillators (sender), getUserMedia + Analyser FFT peak decoding (receiver), progressive canvas drawing. Vercel-ready static site.
+- Sender: pixels → 4-bit gray → SSTV data bits on an audio-clocked oscillator (1100/1500 Hz), 1200 Hz sync per column.
+- Receiver: mic → Goertzel filters at the five SSTV frequencies → state machine (leader → VIS → header bytes → per-column sync + pixels → EOC) with checksum verification. Orb/levels are driven by real mic energy; the soundwave strip shows the actual received frequency stream.
 
-## Run locally
+## Limits (honest)
+
+- Acoustic link only — no network, no pairing codes. ~30–60 cm, quiet room, volume up.
+- Not tested iPhone↔Android in person yet (tests: build + encode→decode simulation).
+- 16-level monochrome preview, not full color, for phone reliability.
+
+## Develop
 
 ```bash
-pnpm install
-pnpm dev
-pnpm build
+pnpm i
+pnpm run build
+pnpm dlx tsx test-audio.ts   # SSTV round-trip simulation
 ```
-
-## Live
-
-Production (Vercel): https://pixecho-sooty.vercel.app

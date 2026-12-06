@@ -1,38 +1,33 @@
-// Decode simulation for header + pixels (run: pnpm dlx tsx test-audio.ts)
-import { buildToneSequence, decodeSequence, parseHeaderNibbles, headerNibblesFor } from "./src/audio";
+// SSTV encode->decode simulation (run: pnpm dlx tsx test-audio.ts)
+import { buildSSTVSequence, decodeSSTVSequence, sequenceDurationMs, visBits, BIT_MS, VIS_BIT_MS, SYNC_MS } from "./src/audio";
 
 function assert(cond: boolean, name: string) {
-  if (!cond) {
-    console.error(`FAIL: ${name}`);
-    process.exit(1);
-  }
+  if (!cond) { console.error(`FAIL: ${name}`); process.exit(1); }
   console.log(`PASS: ${name}`);
 }
 
-// Header parsing guards
-assert(parseHeaderNibbles([2, 0, 0, 16]) === null, "parseHeader rejects non-int/short");
-assert(parseHeaderNibbles([0, 0, 0, 0, 0, 0]) === null, "parseHeader rejects 0x0");
-assert(parseHeaderNibbles([99, 0, 0, 1, 0, 0]) === null, "parseHeader rejects out-of-range nibble");
-{
-  const px = new Uint8Array(32 * 32).fill(7);
-  const hn = headerNibblesFor(32, 32, px);
-  const p = parseHeaderNibbles(hn);
-  assert(p !== null && p.width === 32 && p.height === 32, `parseHeader round-trip 32x32 (${JSON.stringify(p)})`);
-}
+const vis = visBits();
+assert(vis[0] === 0 && vis[9] === 1, "VIS start/stop bits");
+assert(vis.length === 10, "VIS length 10");
 
-// End-to-end decode simulation
-for (const [w, h, fill] of [[32, 32, (i: number) => i % 16], [32, 20, (i: number) => (i * 7) % 16]] as const) {
+for (const [w, h, fill] of [[48, 32, (i: number) => i % 16], [32, 20, (i: number) => (i * 7) % 16]] as const) {
   const pixels = new Uint8Array(w * h);
   for (let i = 0; i < pixels.length; i++) pixels[i] = (fill as any)(i);
-  const events = buildToneSequence(w, h, pixels);
-  const totalMs = events.reduce((a, b) => a + b.durationMs, 0);
-  const dec = decodeSequence(events);
-  assert(dec.header !== null, `header decoded ${w}x${h}`);
+  const events = buildSSTVSequence(w, h, pixels);
+  const total = sequenceDurationMs(events);
+  const dec = decodeSSTVSequence(events);
+  assert(dec.vis === 40, `VIS=40 Robot36 ${w}x${h} got ${dec.vis}`);
   assert(dec.width === w && dec.height === h, `dims ${w}x${h} got ${dec.width}x${dec.height}`);
   assert(dec.checksumOk, `checksum ${w}x${h}`);
   let equal = true;
-  for (let i = 0; i < pixels.length; i++) if (dec.pixels[i] !== pixels[i]) { equal = false; break; }
+  for (let i = 0; i < pixels.length; i++) if (dec.pixels[i] !== pixels[i]) { equal = false; console.log(`  mismatch at ${i}: got ${dec.pixels[i]} want ${pixels[i]}`); break; }
   assert(equal, `pixels equal ${w}x${h}`);
-  console.log(`  ${w}x${h}: ${totalMs}ms tones, ${(totalMs / 1000).toFixed(2)}s`);
+  // freq checks: only standard tones, sync present
+  const freqs = new Set(events.map((e) => e.freq));
+  for (const f of freqs) assert([1100, 1200, 1500, 1900, 2300].includes(f), `standard freq ${f}`);
+  assert(events.some((e) => e.freq === 1200), "has 1200Hz sync");
+  const visDur = events.filter((e) => e.durationMs === VIS_BIT_MS).length;
+  assert(visDur === 10, `10 VIS bits @120ms (got ${visDur})`);
+  console.log(`  ${w}x${h}: ${(total / 1000).toFixed(1)}s total · ${(BIT_MS * 4 * w * h / 1000).toFixed(1)}s pixel data · first column ~${((VIS_BIT_MS * 10 + BIT_MS * 24 + SYNC_MS) / 1000).toFixed(2)}s`);
 }
-console.log("All header + decode simulations passed.");
+console.log("All SSTV simulations passed.");
