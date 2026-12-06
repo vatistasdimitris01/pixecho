@@ -19,6 +19,23 @@ function newAudioContext(): AudioContext {
   return new (window.AudioContext || (window as any).webkitAudioContext)();
 }
 
+
+const ArrowUpIcon = () => (
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+);
+const SignalIcon = () => (
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true"><circle cx="12" cy="12" r="2.2" fill="currentColor" stroke="none"/><path d="M7.5 7.5a6.4 6.4 0 0 0 0 9M16.5 7.5a6.4 6.4 0 0 1 0 9M4.8 4.8a10.2 10.2 0 0 0 0 14.4M19.2 4.8a10.2 10.2 0 0 1 0 14.4"/></svg>
+);
+const PlayIcon = () => (
+  <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.5v13l11-6.5z"/></svg>
+);
+const StopIcon = () => (
+  <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg>
+);
+const ArrowRightIcon = () => (
+  <svg className="arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+);
+
 export default function App() {
   const [screen, setScreen] = useState<Screen>("start");
   const [status, setStatus] = useState<Status>("idle");
@@ -464,24 +481,24 @@ export default function App() {
       {screen === "start" && (
         <div className="startGrid">
           <button className="choice" onClick={() => { setScreen("send"); setStatusText("Add an image to send."); }}>
-            <span className="icon">⬆️</span>
-            <b>Sender</b>
-            <small>Upload image → play sound</small>
+            <span className="index">01 — Send</span>
+            <span className="row"><b>Sender</b><ArrowRightIcon /></span>
+            <small>Upload an image and play it as soundwaves.</small>
           </button>
           <button className="choice" onClick={() => { setScreen("listen"); setStatusText("Tap Start listening, then play sound nearby."); }}>
-            <span className="icon">◉</span>
-            <b>Receiver</b>
-            <small>Listen → draw live</small>
+            <span className="index">02 — Receive</span>
+            <span className="row"><b>Receiver</b><ArrowRightIcon /></span>
+            <small>Listen and watch the picture draw itself, live.</small>
           </button>
         </div>
       )}
 
       {screen === "send" && (
         <div className="card">
-          <button className="back" onClick={backToStart}>← Back</button>
+          <button className="back" onClick={backToStart}>← Start</button>
           {!imgURL ? (
             <label className="big" htmlFor="file">
-              <span>⬆️</span><b>Add image</b><small>Upload or take a photo</small>
+              <ArrowUpIcon /><b>Add image</b><small>Upload or take a photo.<br/>It is turned into soundwaves.</small>
             </label>
           ) : (
             <div className="preview"><img src={imgURL} alt="Chosen" /></div>
@@ -490,31 +507,31 @@ export default function App() {
           {pixels && (
             <figure className="tinyWrap">
               <canvas ref={soundwaveRef} width={640} height={400} className="soundwave" />
-              <figcaption>image as soundwaves</figcaption>
+              <figcaption>Your image, as soundwaves</figcaption>
             </figure>
           )}
           <button className={`primary ${status === "playing" ? "stop" : ""}`} onClick={status === "playing" ? stopSend : playSound} disabled={!pixels}>
-            {status === "playing" ? "■ Stop" : "▶ Play sound"}
+            {status === "playing" ? <StopIcon /> : <PlayIcon />} {status === "playing" ? "Stop" : "Play sound"}
           </button>
-          <div className={`status ${status === "playing" ? "live" : ""}`}>{statusText}{elapsed ? ` • ${elapsed}` : ""}</div>
+          <div className={`status ${status === "playing" ? "playing" : ""}`}><span className="dot" />{statusText}{elapsed ? ` • ${elapsed}` : ""}</div>
           <div className="note">Two phones face-to-face, quiet place, volume up. 32px = fast (~10–15 seconds).</div>
         </div>
       )}
 
       {screen === "listen" && (
         <div className="card">
-          <button className="back" onClick={backToStart}>← Back</button>
+          <button className="back" onClick={backToStart}>← Start</button>
           <canvas ref={orbRef} className="orb" width={220} height={220} />
           <canvas ref={canvasRef} width={640} height={400} className="live" />
           <div className="progress"><i style={{ width: `${progress}%` }} /></div>
           <button className={`primary ${status === "listening" || status === "receiving" || status === "sync" ? "stop" : ""}`} onClick={status === "listening" || status === "receiving" || status === "sync" ? stopListen : startListen}>
-            {status === "listening" || status === "receiving" || status === "sync" ? "■ Stop" : "◉ Start listening"}
+            {status === "listening" || status === "receiving" || status === "sync" ? <StopIcon /> : <SignalIcon />} {status === "listening" || status === "receiving" || status === "sync" ? "Stop" : "Start listening"}
           </button>
-          <div className={`status ${status === "receiving" || status === "listening" ? "live" : ""}`}>{statusText}{elapsed ? ` • ${elapsed}` : ""}</div>
+          <div className={`status ${status === "receiving" || status === "listening" ? "live" : status === "done" ? "done" : ""}`}><span className="dot" />{statusText}{elapsed ? ` • ${elapsed}` : ""}</div>
           <p className="note">Drawing starts instantly after the beep — no wait. Keep phones close and still, quiet room. HTTPS required for mic.</p>
         </div>
       )}
-      <p className="small center">Minimal • No server • Mic only when you tap Start listening.</p>
+      <p className="small center">PixEcho — no server. Mic only when you tap Start listening.</p>
     </div>
   );
 }
