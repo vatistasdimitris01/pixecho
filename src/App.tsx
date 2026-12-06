@@ -478,6 +478,15 @@ export default function App() {
     img.src = url;
   }, []);
 
+  // resting orb so the receiver never looks dead before listening
+  useEffect(() => {
+    if (screen !== "listen") return;
+    levelSmoothRef.current = 0;
+    const t = window.setTimeout(() => { drawOrbOrb(); drawLevels(); }, 30);
+    return () => window.clearTimeout(t);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [screen]);
+
   useEffect(() => () => { stopSend(); stopListen(); }, [stopSend, stopListen]);
 
   const goStart = () => { stopSend(); stopListen(); setScreen("start"); setStatus("idle"); setStatusText("Choose Sender or Receiver."); };
