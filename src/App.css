@@ -77,3 +77,13 @@ button.primary:disabled{opacity:.32;cursor:not-allowed}
 .small{font-size:12px;color:#6e6e73;letter-spacing:.02em}
 .center{text-align:center;margin-top:32px;padding-top:20px;border-top:1px solid #1f1f1f}
 canvas.levels{display:block;width:100%;max-width:100%;background:#000;border:1px solid #1f1f1f;border-radius:14px}
+.resBlock{width:100%;display:flex;flex-direction:column;gap:10px}
+.resLabel,.fieldLabel{font-size:11px;letter-spacing:.16em;text-transform:uppercase;color:#8a8a8e;font-weight:600}
+.resGrid{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+.resBtn{height:44px;border-radius:12px;border:1px solid #2b2b2b;background:transparent;color:#fff;font-weight:650;cursor:pointer}
+.resBtn.active{background:#fff;color:#000;border-color:#fff}
+.resHint{font-size:13px;color:#8a8a8e;text-align:center}
+.placeholder{position:relative;width:100%}
+.placeholderText{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;color:#8a8a8e;font-size:14px;text-align:center;pointer-events:none;padding:12px}
+.placeholderText small{color:#55555a;font-size:12px}
+.placeholder .soundwave{border-style:dashed;border-color:#333336}

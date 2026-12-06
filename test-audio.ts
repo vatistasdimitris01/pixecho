@@ -10,7 +10,7 @@ const vis = visBits();
 assert(vis[0] === 0 && vis[9] === 1, "VIS start/stop bits");
 assert(vis.length === 10, "VIS length 10");
 
-for (const [w, h, fill] of [[48, 32, (i: number) => i % 16], [32, 20, (i: number) => (i * 7) % 16]] as const) {
+for (const [w, h, fill] of [[48, 32, (i: number) => i % 16], [96, 64, (i: number) => (i * 3) % 16], [128, 86, (i: number) => (i * 5) % 16], [192, 128, (i: number) => (i * 7) % 16]] as const) {
   const pixels = new Uint8Array(w * h);
   for (let i = 0; i < pixels.length; i++) pixels[i] = (fill as any)(i);
   const events = buildSSTVSequence(w, h, pixels);

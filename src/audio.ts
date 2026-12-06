@@ -17,11 +17,22 @@ export const SYNC_MS = 10;
 export const LEADER1_MS = 300;
 export const LEADER2_MS = 300;
 export const EOC_MS = 300;
-export const DEFAULT_WIDTH = 48;
-export const MAX_WIDTH = 48;
+export const DEFAULT_WIDTH = 96;
+export const MAX_WIDTH = 192;
 export const MIN_WIDTH = 8;
 export const BITS_PER_PIXEL = 4;
 export const VIS_CODE = 40; // Robot36
+export const RESOLUTIONS = [
+  { id: "small", label: "S", width: 48 },
+  { id: "medium", label: "M", width: 96 },
+  { id: "large", label: "L", width: 128 },
+  { id: "full", label: "Full", width: 192 },
+] as const;
+export type ResId = (typeof RESOLUTIONS)[number]["id"];
+export function estimateSSTVms(width: number, height: number): number {
+  const overhead = LEADER1_MS + 10 + LEADER2_MS + 10 + 10 + 10 + 10 * VIS_BIT_MS + 24 * BIT_MS + EOC_MS;
+  return overhead + width * (SYNC_MS + height * BITS_PER_PIXEL * BIT_MS);
+}
 export const CANDIDATE_FREQS = [F0, FSYNC, F1, FVIS, FEOC];
 
 export type ToneEvent = { freq: number; durationMs: number };
@@ -100,7 +111,7 @@ export function decodeSSTVSequence(events: ToneEvent[]) {
   const pixels = new Uint8Array(width * height);
   let cx = -1, cy = 0; // first column sync brings cx to 0
   let guard = 0;
-  while (pos < samples.length && guard++ < 10000) {
+  while (pos < samples.length && guard++ < 200000) {
     const f = at(pos);
     if (f === FEOC) break;
     if (f === FSYNC) { pos += SYNC_MS; cx++; cy = 0; continue; }

@@ -2,9 +2,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import "./App.css";
 import {
   BIT_MS, VIS_BIT_MS, CANDIDATE_FREQS,
-  FSYNC, F1, FVIS, FEOC,
-  DEFAULT_WIDTH, MAX_WIDTH, BITS_PER_PIXEL,
-  buildSSTVSequence, sequenceDurationMs, checksum,
+  FSYNC, F1, FVIS, FEOC, type ResId,
+  DEFAULT_WIDTH, MAX_WIDTH, BITS_PER_PIXEL, RESOLUTIONS,
+  buildSSTVSequence, sequenceDurationMs, checksum, estimateSSTVms,
 } from "./audio";
 
 type Screen = "start" | "send" | "listen";
@@ -53,6 +53,10 @@ export default function App() {
   const [progress, setProgress] = useState(0);
   const [elapsed, setElapsed] = useState("");
   const [rxLabel, setRxLabel] = useState("");
+  const [resId, setResId] = useState<ResId>("medium");
+  const [srcImg, setSrcImg] = useState<HTMLImageElement | null>(null);
+  const [rxHasImage, setRxHasImage] = useState(false);
+  const [rxHasWave, setRxHasWave] = useState(false);
 
   const sendCtxRef = useRef<AudioContext | null>(null);
   const sendNodesRef = useRef<{ osc: OscillatorNode; gain: GainNode } | null>(null);
@@ -217,7 +221,7 @@ export default function App() {
     drawGray(canvasRef.current, 0, 0, new Uint8Array(0));
     const wctx = waveRef.current?.getContext("2d");
     if (wctx && waveRef.current) { wctx.fillStyle = "#000"; wctx.fillRect(0, 0, waveRef.current.width, waveRef.current.height); }
-    setRxLabel("");
+    setRxLabel(""); setRxHasImage(false); setRxHasWave(false);
   }, [drawGray]);
 
   const startListen = useCallback(async () => {
@@ -388,7 +392,7 @@ export default function App() {
               rxRef.current = { w, h, data: new Uint8Array(w * h), cs, col: 0, row: 0 };
               d.state = "data"; d.curPixel = 0; d.curPixelBits = 0;
               setStatus("data"); setStatusText(`Receiving ${w}×${h} — columns drawing live…`);
-              setRxLabel(`${w}×${h} SSTV · VIS 40`);
+              setRxLabel(`${w}×${h} SSTV · VIS 40`); setRxHasImage(true); setRxHasWave(true);
             } else {
               d.state = "waiting";
               setStatus("listening"); setStatusText("Header error — listening again…");
@@ -451,41 +455,75 @@ export default function App() {
   }
 
   // ---------- image handling ----------
+  const encodeImage = useCallback((img: HTMLImageElement, targetW: number) => {
+    const scale = targetW / img.width;
+    const w = Math.max(8, Math.min(MAX_WIDTH, Math.round(targetW)));
+    const h = Math.max(4, Math.min(MAX_WIDTH, Math.round(img.height * scale)));
+    const c = document.createElement("canvas");
+    c.width = w; c.height = h;
+    const g = c.getContext("2d")!;
+    g.drawImage(img, 0, 0, w, h);
+    const d = g.getImageData(0, 0, w, h).data;
+    const data = new Uint8Array(w * h);
+    for (let i = 0; i < w * h; i++) {
+      const lum = 0.299 * d[i * 4] + 0.587 * d[i * 4 + 1] + 0.114 * d[i * 4 + 2];
+      data[i] = Math.round((lum / 255) * 15) & 15;
+    }
+    setPixels({ width: w, height: h, data });
+    setProgress(0); setElapsed("");
+    const est = Math.round(estimateSSTVms(w, h) / 1000);
+    setStatusText(`${w}×${h} · SSTV Robot36 mono · ~${est}s to send`);
+  }, []);
+
   const onFile = useCallback((f: File | undefined) => {
     if (!f) return;
     const url = URL.createObjectURL(f);
     const img = new Image();
     img.onload = () => {
-      const targetW = DEFAULT_WIDTH;
-      const scale = targetW / img.width;
-      const w = Math.max(8, Math.round(img.width * scale));
-      const h = Math.max(4, Math.min(MAX_WIDTH, Math.round(img.height * scale)));
-      const c = document.createElement("canvas");
-      c.width = w; c.height = h;
-      const g = c.getContext("2d")!;
-      g.drawImage(img, 0, 0, w, h);
-      const d = g.getImageData(0, 0, w, h).data;
-      const data = new Uint8Array(w * h);
-      for (let i = 0; i < w * h; i++) {
-        const lum = 0.299 * d[i * 4] + 0.587 * d[i * 4 + 1] + 0.114 * d[i * 4 + 2];
-        data[i] = Math.round((lum / 255) * 15) & 15;
-      }
+      const targetW = RESOLUTIONS.find((r) => r.id === resId)?.width ?? DEFAULT_WIDTH;
       setImgURL(url);
-      setPixels({ width: w, height: h, data });
-      setProgress(0); setElapsed("");
-      setStatusText(`${w}×${h} · SSTV Robot36 mono · 16 gray levels`);
+      setSrcImg(img);
+      encodeImage(img, targetW);
     };
     img.src = url;
-  }, []);
+  }, [resId, encodeImage]);
+
+  // re-encode when resolution changes
+  useEffect(() => {
+    if (!srcImg) return;
+    const targetW = RESOLUTIONS.find((r) => r.id === resId)?.width ?? DEFAULT_WIDTH;
+    encodeImage(srcImg, targetW);
+  }, [resId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // resting orb so the receiver never looks dead before listening
+  // gentle breathing ring while idle; live loop takes over when listening
   useEffect(() => {
     if (screen !== "listen") return;
-    levelSmoothRef.current = 0;
-    const t = window.setTimeout(() => { drawOrbOrb(); drawLevels(); }, 30);
-    return () => window.clearTimeout(t);
+    let raf = 0, alive = true;
+    const loop = () => {
+      if (!alive || listeningRef.current) { raf = requestAnimationFrame(loop); return; }
+      const tt = performance.now() / 1000;
+      levelSmoothRef.current = 0.06 + Math.sin(tt * 1.2) * 0.035;
+      drawOrbOrb();
+      if (!levelsRef.current?.hasAttribute("data-drawn")) drawLevels();
+      raf = requestAnimationFrame(loop);
+    };
+    raf = requestAnimationFrame(loop);
+    // draw placeholders once
+    drawLevels();
+    const wctx = waveRef.current?.getContext("2d");
+    if (wctx && waveRef.current) { wctx.fillStyle = "#000"; wctx.fillRect(0,0,waveRef.current.width,waveRef.current.height); wctx.strokeStyle="rgba(255,255,255,.15)"; wctx.beginPath(); wctx.moveTo(0,waveRef.current.height/2); wctx.lineTo(waveRef.current.width,waveRef.current.height/2); wctx.stroke(); }
+    drawGray(canvasRef.current, 0, 0, new Uint8Array(0));
+    return () => { alive = false; cancelAnimationFrame(raf); };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [screen]);
+
+  // mark receiver placeholders when live data arrives
+  useEffect(() => {
+    if (rxRef.current.w > 0) setRxHasImage(true);
+    else if (status !== "data") setRxHasImage(false);
+    if (waveHistoryRef.current.length > 4) setRxHasWave(true);
+  }, [status, rxLabel]);
 
   useEffect(() => () => { stopSend(); stopListen(); }, [stopSend, stopListen]);
 
@@ -523,22 +561,39 @@ export default function App() {
           <label className="big">
             <ArrowUpIcon />
             <b>{pixels ? "Change image" : "Upload an image"}</b>
-            <small>JPG or PNG · we shrink it to a small frame so it can travel through the air</small>
+            <small>JPG or PNG · pick a size below, then we shrink it to that width so it can travel through the air</small>
             <input type="file" accept="image/*" onChange={(e) => onFile(e.target.files?.[0])} />
           </label>
+          <div className="resBlock">
+            <div className="resLabel">SEND SIZE</div>
+            <div className="resGrid">
+              {RESOLUTIONS.map((r) => (
+                <button key={r.id} className={`resBtn${resId === r.id ? " active" : ""}`} onClick={() => setResId(r.id)}>{r.label}</button>
+              ))}
+            </div>
+            <div className="resHint">
+              {RESOLUTIONS.find((r) => r.id === resId)?.width}px wide
+              {pixels ? ` · ~${Math.round(estimateSSTVms(pixels.width, pixels.height) / 1000)}s to send · first pixels in ~2s` : resId === "small" ? " · fastest, smallest" : resId === "medium" ? " · balanced size (default)" : resId === "large" ? " · sharper, slower" : " · sharpest, slowest — upload to see exact time"}
+            </div>
+          </div>
           {pixels && (
             <>
               <div className="tinyWrap">
+                <div className="fieldLabel">YOUR IMAGE — PIXELS</div>
                 <canvas ref={canvasRef} width={480} height={300} className="soundwave" />
-                <figcaption>Pixel preview · live soundwave below</figcaption>
+                <figcaption>{pixels.width}×{pixels.height} · 16 gray levels</figcaption>
               </div>
-              <canvas ref={waveRef} width={480} height={120} className="soundwave" />
+              <div className="tinyWrap">
+                <div className="fieldLabel">SOUNDWAVE — SSTV TONES OUT</div>
+                <canvas ref={waveRef} width={480} height={120} className="soundwave" />
+                <figcaption>Plays as tones when you press Play</figcaption>
+              </div>
               <div className="progress"><i style={{ width: `${Math.round(progress * 100)}%` }} /></div>
               <div className="status playing"><span className="dot" /><span>{statusText}{elapsed ? ` · ${elapsed}` : ""}</span></div>
               {status === "playing"
                 ? <button className="primary stop" onClick={stopSend}><StopIcon /> Stop</button>
                 : <button className="primary" onClick={playSend}><PlayIcon /> Play SSTV tones</button>}
-              <p className="note">Full frame takes about a minute at phone-safe speed. First columns appear on the other phone in the first few seconds.</p>
+              <p className="note">Bigger size = clearer, but slower — the air link is slow. First columns appear in ~2s at any size.</p>
             </>
           )}
           {!pixels && (
@@ -551,14 +606,31 @@ export default function App() {
       {screen === "listen" && (
         <div className="card">
           <button className="back" onClick={goStart}>← Back</button>
-          <canvas ref={orbRef} width={448} height={448} className="orb" />
-          <canvas ref={levelsRef} width={480} height={56} className="levels" />
+          <div className="tinyWrap">
+            <div className="fieldLabel">LISTENING ORB</div>
+            <canvas ref={orbRef} width={448} height={448} className="orb" />
+            <figcaption>{listeningRef.current ? "Ring is live sound level" : "Breathing — tap Start listening"}</figcaption>
+          </div>
+          <div className="tinyWrap">
+            <div className="fieldLabel">SOUND LEVEL</div>
+            <canvas ref={levelsRef} width={480} height={56} className="levels" />
+          </div>
           <div className="status live"><span className="dot" /><span>{statusText}</span></div>
           <div className="tinyWrap">
-            <canvas ref={canvasRef} width={480} height={320} className="soundwave" />
-            <figcaption>{rxLabel || "Received image — draws live"}</figcaption>
+            <div className="fieldLabel">RECEIVED IMAGE — DRAWS LIVE</div>
+            <div className="placeholder">
+              <canvas ref={canvasRef} width={480} height={320} className="soundwave" />
+              {!rxHasImage && <div className="placeholderText">Waiting for tones…<small>Sender plays SSTV, this draws itself</small></div>}
+            </div>
+            <figcaption>{rxLabel || "Nothing yet — press Start listening"}</figcaption>
           </div>
-          <canvas ref={waveRef} width={480} height={110} className="soundwave" />
+          <div className="tinyWrap">
+            <div className="fieldLabel">INCOMING SOUNDWAVE</div>
+            <div className="placeholder">
+              <canvas ref={waveRef} width={480} height={110} className="soundwave" />
+              {!rxHasWave && <div className="placeholderText">Waiting for tones…<small>Live frequency stream appears here</small></div>}
+            </div>
+          </div>
           <button className="primary stop" onClick={stopListen}><StopIcon /> Stop</button>
           <button className="primary" onClick={() => void startListen()}><SignalIcon /> Start listening</button>
           <button className="back" onClick={resetRx}>Reset picture</button>
