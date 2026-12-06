@@ -1,17 +1,20 @@
-// PixEcho acoustic protocol — v2 (header duplicated for robustness, live-fast)
-export const PIXEL_MS = 15;
-export const ROW_SYNC_MS = 24;
-export const SYNC_FREQ = 2600;
-export const SYNC_MS = 350;
-export const HEADER_SYNC_MS = 140;
+// PixEcho acoustic protocol — v3 (continuous frame, linear tones, voting decoder)
+// Fixes v2 root causes: 15ms symbols were below FFT frequency resolution for log-spaced
+// low tones, 2600Hz sync too weak for phone speakers, row-sync single-tick boundaries
+// caused misalignment, duplicated header conflicted with data restart.
+
+export const PIXEL_MS = 24;
+export const SYNC_FREQ = 2050;
+export const SYNC_MS = 220;
+export const HEADER_SYNC_MS = 220;
 export const SYNC_DETECT_MS = 110;
 export const DEFAULT_WIDTH = 32;
 export const MAX_WIDTH = 32;
 
-// 16 log-spaced data tones 550–1800 Hz. Sync is separate so it never decodes as a pixel.
-export const TONE_FREQS: number[] = Array.from({ length: 16 }, (_, i) => {
-  return 550 * Math.pow(1800 / 550, i / 15);
-});
+// 16 linear tones 500-1700 Hz (80Hz steps). Linear spacing gives uniform
+// frequency resolution so short symbols stay separable; all in phone-speaker sweet spot.
+// Sync sits 350Hz above data max, still speaker-friendly.
+export const TONE_FREQS: number[] = Array.from({ length: 16 }, (_, i) => 500 + i * 80);
 
 export const CANDIDATE_FREQS: number[] = [...TONE_FREQS, SYNC_FREQ];
 
@@ -24,7 +27,7 @@ export function levelForFreq(freq: number): number {
   let best = 0;
   let bestDist = Infinity;
   for (let i = 0; i < 16; i++) {
-    const d = Math.abs(Math.log(freq) - Math.log(TONE_FREQS[i]));
+    const d = Math.abs(freq - TONE_FREQS[i]);
     if (d < bestDist) {
       bestDist = d;
       best = i;
@@ -45,7 +48,6 @@ export function checksum(pixels: Uint8Array): number {
   return s;
 }
 
-// Pure header parsing (shared by live decoder + simulation test)
 export function parseHeaderNibbles(nibbles: number[]): {
   width: number;
   height: number;
@@ -69,17 +71,12 @@ export function headerNibblesFor(width: number, height: number, pixels: Uint8Arr
 export function buildToneSequence(width: number, height: number, pixels: Uint8Array): ToneEvent[] {
   const events: ToneEvent[] = [];
   const hn = headerNibblesFor(width, height, pixels);
-  // Sync + header twice (robust header retry on real phones)
-  for (let pass = 0; pass < 2; pass++) {
-    events.push({ freq: SYNC_FREQ, durationMs: pass === 0 ? SYNC_MS : HEADER_SYNC_MS });
-    for (const n of hn) events.push({ freq: freqForLevel(n), durationMs: PIXEL_MS });
-  }
-  // Data: row sync + pixels per row (continuous tones, no gaps)
-  for (let y = 0; y < height; y++) {
-    events.push({ freq: SYNC_FREQ, durationMs: ROW_SYNC_MS });
-    for (let x = 0; x < width; x++) {
-      events.push({ freq: freqForLevel(pixels[y * width + x]), durationMs: PIXEL_MS });
-    }
+  // Single sync + single header, then data as one continuous stream (no gaps, no row sync).
+  // Receiver knows w*h after header and counts fixed slots — no fragile row-boundary detection.
+  events.push({ freq: SYNC_FREQ, durationMs: SYNC_MS });
+  for (const n of hn) events.push({ freq: freqForLevel(n), durationMs: PIXEL_MS });
+  for (let i = 0; i < pixels.length; i++) {
+    events.push({ freq: freqForLevel(pixels[i]), durationMs: PIXEL_MS });
   }
   return events;
 }
@@ -88,7 +85,7 @@ export function sequenceDurationMs(events: ToneEvent[]): number {
   return events.reduce((a, b) => a + b.durationMs, 0);
 }
 
-// --- Simulate decoder on an ideal 1ms sample stream (unit-test guard for header + pixels) ---
+// Simulate decoder on an ideal 1ms sample stream (mirrors v3 live logic)
 export function decodeSequence(events: ToneEvent[]): {
   width: number;
   height: number;
@@ -101,7 +98,6 @@ export function decodeSequence(events: ToneEvent[]): {
     const n = Math.round(e.durationMs);
     for (let i = 0; i < n; i++) samples.push(e.freq);
   }
-  // Find first sync run, skip it, read header — if invalid, skip to next sync and retry (mirrors live retry).
   let idx = 0;
   let header: ReturnType<typeof parseHeaderNibbles> = null;
   let width = 0;
@@ -110,9 +106,9 @@ export function decodeSequence(events: ToneEvent[]): {
   let dataIdx: number | null = null;
   for (let attempt = 0; attempt < 2 && !header; attempt++) {
     while (idx < samples.length && !isSyncFreq(samples[idx])) idx++;
-    // skip sync tone length: use remaining sync run length
     let syncLen = 0;
     while (idx + syncLen < samples.length && isSyncFreq(samples[idx + syncLen])) syncLen++;
+    if (syncLen < SYNC_DETECT_MS) continue;
     idx += syncLen;
     const nibbles: number[] = [];
     for (let k = 0; k < 6; k++) {
@@ -128,25 +124,6 @@ export function decodeSequence(events: ToneEvent[]): {
       height = header.height;
       expectedCs = header.checksum;
       dataIdx = idx;
-      // Skip duplicated second header if present (mirrors live receiver long-sync restart)
-      {
-        let v = idx;
-        let syncLen2 = 0;
-        while (v + syncLen2 < samples.length && isSyncFreq(samples[v + syncLen2])) syncLen2++;
-        if (syncLen2 >= 40) {
-          const v2 = v + syncLen2;
-          const nib2: number[] = [];
-          for (let k = 0; k < 6; k++) {
-            const sl = samples.slice(v2 + k * PIXEL_MS, v2 + (k + 1) * PIXEL_MS);
-            if (!sl.length) break;
-            nib2.push(levelForFreq(sl.reduce((a, b) => a + b, 0) / sl.length));
-          }
-          const p2 = parseHeaderNibbles(nib2);
-          if (p2 && p2.width === width && p2.height === height) {
-            dataIdx = v2 + 6 * PIXEL_MS;
-          }
-        }
-      }
       break;
     }
   }
@@ -154,15 +131,12 @@ export function decodeSequence(events: ToneEvent[]): {
   if (dataIdx !== null) {
     idx = dataIdx;
     let pos = 0;
-    for (let y = 0; y < height; y++) {
-      idx += ROW_SYNC_MS;
-      for (let x = 0; x < width; x++) {
-        if (idx + PIXEL_MS > samples.length) break;
-        const slice = samples.slice(idx, idx + PIXEL_MS);
-        const avgFreq = slice.reduce((a, b) => a + b, 0) / Math.max(1, slice.length);
-        pixels[pos++] = levelForFreq(avgFreq);
-        idx += PIXEL_MS;
-      }
+    for (let i = 0; i < width * height; i++) {
+      if (idx + PIXEL_MS > samples.length) break;
+      const slice = samples.slice(idx, idx + PIXEL_MS);
+      const avgFreq = slice.reduce((a, b) => a + b, 0) / Math.max(1, slice.length);
+      pixels[pos++] = levelForFreq(avgFreq);
+      idx += PIXEL_MS;
     }
   }
   return { width, height, pixels, checksumOk: width > 0 && checksum(pixels) === expectedCs, header };

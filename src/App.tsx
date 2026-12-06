@@ -6,7 +6,6 @@ import {
   PIXEL_MS,
   SYNC_DETECT_MS,
   isSyncFreq,
-  levelForFreq,
   buildToneSequence,
   sequenceDurationMs,
   parseHeaderNibbles,
@@ -58,24 +57,29 @@ export default function App() {
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const orbRef = useRef<HTMLCanvasElement | null>(null);
+  const levelsRef = useRef<HTMLCanvasElement | null>(null);
   const soundwaveRef = useRef<HTMLCanvasElement | null>(null);
+  const listenGenRef = useRef(0);
 
   const decodeRef = useRef({
     state: "waiting" as "waiting" | "header" | "data",
     syncAcc: 0,
     header: [] as number[],
     headerArmed: false,
+    headerArmedCount: 0,
     pixAcc: 0,
     width: 0,
     height: 0,
     cs: 0,
     row: 0,
     col: 0,
-    expectSync: true,
     syncInDataAcc: 0,
     received: 0,
     startAt: 0,
     lastTick: 0,
+    slotVotes: [] as number[],
+    lastDataAt: 0,
+    lastProgressAt: 0,
   });
   const currentDataRef = useRef<Uint8Array>(new Uint8Array(32 * 32));
   const listeningRef = useRef(false);
@@ -106,9 +110,9 @@ export default function App() {
       const y = Math.floor(i / w);
       const amp = data[i] / 15;
       const cy = (y + 0.5) * cellH;
-      const bh = Math.max(2, amp * (cellH - 4));
-      const bx = x * cellW + cellW / 2 - Math.max(1, cellW * 0.18);
-      ctx.fillRect(bx, cy - bh / 2, Math.max(2, cellW * 0.36), bh);
+      const bh = Math.max(2, amp * (cellH - 2));
+      const bx = x * cellW + cellW / 2 - Math.max(1, cellW * 0.2);
+      ctx.fillRect(bx, cy - bh / 2, Math.max(2, cellW * 0.4), bh);
     }
   }, []);
 
@@ -124,8 +128,38 @@ export default function App() {
     [drawAsSoundwave]
   );
 
-  // Orb: static when idle, pulses ONLY from real mic level / decoded tone when listening.
-  const drawOrb = useCallback(() => {
+  const drawLevels = useCallback((freq: Uint8Array | null, binHz: number) => {
+    const c = levelsRef.current;
+    if (!c) return;
+    const ctx = c.getContext("2d");
+    if (!ctx) return;
+    const W = c.width;
+    const H = c.height;
+    ctx.fillStyle = "#000";
+    ctx.fillRect(0, 0, W, H);
+    const n = CANDIDATE_FREQS.length;
+    const slot = W / n;
+    for (let i = 0; i < n; i++) {
+      let v = 0;
+      if (freq) {
+        const bin = Math.round(CANDIDATE_FREQS[i] / binHz);
+        v = Math.max(
+          freq[Math.max(0, bin - 1)] || 0,
+          freq[bin] || 0,
+          freq[Math.min(freq.length - 1, bin + 1)] || 0
+        );
+      }
+      const h = Math.max(2, (v / 255) * (H - 16));
+      const bw = Math.max(3, slot * 0.55);
+      const bx = i * slot + (slot - bw) / 2;
+      const isSync = i === n - 1;
+      ctx.fillStyle = isSync ? "#fff" : "rgba(255,255,255,0.92)";
+      ctx.fillRect(bx, H - 6 - h, bw, h);
+    }
+  }, []);
+
+  // Orb + live levels: static when idle, driven ONLY by real mic data when listening.
+  const drawOrbAndLevels = useCallback(() => {
     const c = orbRef.current;
     if (!c) return;
     const ctx = c.getContext("2d");
@@ -139,7 +173,6 @@ export default function App() {
 
     const analyser = listenAnalyserRef.current;
     if (!analyser || !listeningRef.current) {
-      // Static clean orb (no idle animation)
       ctx.strokeStyle = "rgba(255,255,255,0.85)";
       ctx.lineWidth = 1.5;
       ctx.beginPath();
@@ -149,6 +182,7 @@ export default function App() {
       ctx.beginPath();
       ctx.arc(cx, cy, 12, 0, Math.PI * 2);
       ctx.fill();
+      drawLevels(null, 1);
       return;
     }
 
@@ -159,9 +193,8 @@ export default function App() {
     let sum = 0;
     for (let i = 0; i < time.length; i++) sum += time[i] * time[i];
     const rms = Math.sqrt(sum / time.length);
-    const amp = Math.min(1, rms * 6);
+    const amp = Math.min(1, rms * 8);
 
-    // dominant candidate tone (real)
     const binHz = analyser.context.sampleRate / analyser.fftSize;
     let best = -1;
     let bestVal = 0;
@@ -171,32 +204,32 @@ export default function App() {
       if (v > bestVal) { bestVal = v; best = i; }
     }
     const levelNorm = best >= 0 && best < 16 ? best / 15 : best === 16 ? 1 : 0;
-    const hasTone = bestVal > 18;
+    const hasTone = bestVal > 12;
 
-    // outer ring radius driven by real amplitude
     ctx.strokeStyle = "rgba(255,255,255,0.9)";
     ctx.lineWidth = 2;
     ctx.beginPath();
     ctx.arc(cx, cy, 52 + amp * 34, 0, Math.PI * 2);
     ctx.stroke();
 
-    // inner dot size driven by real tone level (sync = max)
     ctx.fillStyle = hasTone ? "#fff" : "rgba(255,255,255,0.3)";
     ctx.beginPath();
     ctx.arc(cx, cy, 8 + (hasTone ? levelNorm * 20 : 0), 0, Math.PI * 2);
     ctx.fill();
-  }, []);
+
+    drawLevels(freq, binHz);
+  }, [drawLevels]);
 
   useEffect(() => {
     if (screen !== "listen") return;
-    drawOrb();
+    drawOrbAndLevels();
     const loop = () => {
-      drawOrb();
+      drawOrbAndLevels();
       orbRafRef.current = requestAnimationFrame(loop);
     };
     loop();
     return () => cancelAnimationFrame(orbRafRef.current);
-  }, [screen, drawOrb]);
+  }, [screen, drawOrbAndLevels]);
 
   const onFile = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -254,8 +287,8 @@ export default function App() {
       offset += ev.durationMs;
     }
     gain.gain.setValueAtTime(0.0001, base);
-    gain.gain.exponentialRampToValueAtTime(0.18, base + 0.004);
-    gain.gain.setValueAtTime(0.18, base + totalMs / 1000 - 0.005);
+    gain.gain.exponentialRampToValueAtTime(0.26, base + 0.004);
+    gain.gain.setValueAtTime(0.26, base + totalMs / 1000 - 0.005);
     gain.gain.exponentialRampToValueAtTime(0.0001, base + totalMs / 1000);
     osc.start(base);
     osc.stop(base + totalMs / 1000 + 0.05);
@@ -274,12 +307,12 @@ export default function App() {
   }, [pixels, stopSend]);
 
   const stopListen = useCallback(() => {
+    listenGenRef.current++;
     listeningRef.current = false;
     if (listenTimerRef.current) { clearInterval(listenTimerRef.current); listenTimerRef.current = null; }
     if (listenStreamRef.current) { listenStreamRef.current.getTracks().forEach((t) => t.stop()); listenStreamRef.current = null; }
     if (listenCtxRef.current) { void listenCtxRef.current.close().catch(() => {}); listenCtxRef.current = null; }
     listenAnalyserRef.current = null;
-    cancelAnimationFrame(orbRafRef.current);
     setStatus("idle");
     setStatusText("Stopped listening.");
   }, []);
@@ -290,25 +323,40 @@ export default function App() {
 
   const startListen = useCallback(async () => {
     stopListen();
+    const gen = listenGenRef.current;
     setStatus("listening"); setStatusText("Listening… starting mic…"); setProgress(0); setElapsed("");
     const d = decodeRef.current;
-    d.state = "waiting"; d.syncAcc = 0; d.header = []; d.headerArmed = false; d.pixAcc = 0;
-    d.width = 0; d.height = 0; d.cs = 0; d.row = 0; d.col = 0; d.expectSync = true; d.syncInDataAcc = 0;
-    d.received = 0; d.startAt = 0; d.lastTick = performance.now();
+    d.state = "waiting"; d.syncAcc = 0; d.header = []; d.headerArmed = false; d.headerArmedCount = 0; d.pixAcc = 0;
+    d.width = 0; d.height = 0; d.cs = 0; d.row = 0; d.col = 0; d.syncInDataAcc = 0;
+    d.received = 0; d.startAt = 0; d.lastTick = performance.now(); d.slotVotes = []; d.lastDataAt = 0; d.lastProgressAt = 0;
     currentDataRef.current = new Uint8Array(32 * 32);
-    // blank soundwave canvas ready
     requestAnimationFrame(() => drawLive(32, 32, new Uint8Array(32 * 32)));
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
+      const md = navigator.mediaDevices;
+      if (!md || !md.getUserMedia) {
+        setStatus("error");
+        setStatusText("Mic not available here — needs HTTPS in Safari/Chrome.");
+        return;
+      }
+      const stream = await md.getUserMedia({
         audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
       });
+      if (listenGenRef.current !== gen) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
       listenStreamRef.current = stream;
       const ctx = newAudioContext();
       void ctx.resume().catch(() => {});
+      if (listenGenRef.current !== gen) {
+        stream.getTracks().forEach((t) => t.stop());
+        void ctx.close().catch(() => {});
+        return;
+      }
       listenCtxRef.current = ctx;
       const src = ctx.createMediaStreamSource(stream);
       const analyser = ctx.createAnalyser();
-      analyser.fftSize = 2048;
+      analyser.fftSize = 1024;
       analyser.smoothingTimeConstant = 0.15;
       src.connect(analyser);
       listenAnalyserRef.current = analyser;
@@ -319,6 +367,37 @@ export default function App() {
       const freqData = new Uint8Array(analyser.frequencyBinCount);
       const timeData = new Float32Array(analyser.fftSize);
 
+      const mostCommon = (votes: number[]): number | null => {
+        if (!votes.length) return null;
+        // Middle-window vote: ignore first+last tick (FFT transition edges) so an
+        // 8ms phase lag cannot flip the slot to the previous tone. With 5 ticks/slot
+        // this votes on the stable middle 3 ticks — fixes header-as-sync and 1px shift.
+        const core = votes.length >= 4 ? votes.slice(1, votes.length - 1) : votes;
+        const counts = new Map<number, number>();
+        let bestVote: number | null = null;
+        let bestCount = 0;
+        for (const v of core) {
+          const c = (counts.get(v) || 0) + 1;
+          counts.set(v, c);
+          if (c > bestCount) { bestCount = c; bestVote = v; }
+        }
+        return bestVote;
+      };
+
+      const finishData = (partial: boolean) => {
+        if (d.state !== "data") return;
+        const dt2 = (performance.now() - d.startAt) / 1000;
+        setElapsed(`Received in ${dt2.toFixed(2)}s`);
+        setStatus("done");
+        let cs = 0;
+        for (let i = 0; i < d.width * d.height; i++) cs = (cs + currentDataRef.current[i]) & 255;
+        const ok = cs === d.cs && !partial;
+        setStatusText(ok ? "Done" : "Done — mostly there.");
+        listeningRef.current = false;
+        if (listenTimerRef.current) { clearInterval(listenTimerRef.current); listenTimerRef.current = null; }
+        if (listenStreamRef.current) { listenStreamRef.current.getTracks().forEach((t) => t.stop()); listenStreamRef.current = null; }
+      };
+
       listenTimerRef.current = window.setInterval(() => {
         if (!listeningRef.current || !listenAnalyserRef.current) return;
         analyser.getByteFrequencyData(freqData as any);
@@ -327,7 +406,6 @@ export default function App() {
         for (let i = 0; i < timeData.length; i++) sum += timeData[i] * timeData[i];
         const rms = Math.sqrt(sum / timeData.length);
 
-        // Candidate-frequency detection (only our 17 tones matter) — robust vs noise
         const binHz = ctx.sampleRate / analyser.fftSize;
         let bestIdx = -1;
         let bestVal = 0;
@@ -342,9 +420,10 @@ export default function App() {
         }
 
         const now = performance.now();
-        // silence / too quiet: freeze (don't advance timers), waiting resets sync
-        if (rms < 0.002 || bestVal < 12 || bestIdx < 0) {
+        if (rms < 0.0008 || bestVal < 9 || bestIdx < 0) {
           if (d.state === "waiting") d.syncAcc = 0;
+          if (d.state === "header" && d.headerArmed) d.headerArmedCount = 0;
+          if (d.state === "data" && d.received > 0 && now - d.lastDataAt > 2600) finishData(true);
           d.lastTick = now;
           return;
         }
@@ -354,41 +433,54 @@ export default function App() {
         if (dt > 80) dt = 80;
         d.lastTick = now;
         const freq = CANDIDATE_FREQS[bestIdx];
-        const sync = isSyncFreq(freq);
+        const sync = isSyncFreq(freq) || bestIdx === 16;
 
         if (d.state === "waiting") {
           if (sync) {
             d.syncAcc += dt;
             if (d.syncAcc >= SYNC_DETECT_MS) {
-              d.state = "header"; d.header = []; d.headerArmed = false; d.pixAcc = 0; d.syncAcc = 0;
+              d.state = "header"; d.header = []; d.headerArmed = false; d.headerArmedCount = 0; d.pixAcc = 0; d.slotVotes = []; d.syncAcc = 0;
               setStatus("sync"); setStatusText("Sync received — reading header…");
             }
-          } else d.syncAcc = 0;
+          } else {
+            d.syncAcc = Math.max(0, d.syncAcc - dt * 2);
+          }
           return;
         }
 
         if (d.state === "header") {
           if (!d.headerArmed) {
-            if (!sync) { d.headerArmed = true; d.pixAcc = 0; }
+            if (!sync) {
+              d.headerArmedCount++;
+              if (d.headerArmedCount >= 2) { d.headerArmed = true; d.pixAcc = 8; d.slotVotes = []; }
+            } else d.headerArmedCount = 0;
             return;
           }
+          d.slotVotes.push(bestIdx);
           d.pixAcc += dt;
           while (d.pixAcc >= PIXEL_MS) {
             d.pixAcc -= PIXEL_MS;
-            if (sync) continue; // stray sync bucket (e.g. between header passes) — skip nibble
-            d.header.push(levelForFreq(freq));
+            const votes = d.slotVotes.splice(0);
+            const majority = votes.length ? mostCommon(votes) : bestIdx;
+            if (majority === null) continue;
+            if (majority === 16) {
+              d.state = "waiting"; d.syncAcc = 0; d.header = []; d.headerArmed = false; d.headerArmedCount = 0; d.pixAcc = 0; d.slotVotes = [];
+              setStatus("listening"); setStatusText("Header missed — still listening, play again.");
+              return;
+            }
+            d.header.push(majority);
             if (d.header.length >= 6) {
               const parsed = parseHeaderNibbles(d.header.slice(0, 6));
               if (parsed) {
                 d.width = parsed.width; d.height = parsed.height; d.cs = parsed.checksum;
-                d.state = "data"; d.row = 0; d.col = 0; d.expectSync = true; d.syncInDataAcc = 0;
-                d.pixAcc = 0; d.received = 0; d.startAt = performance.now();
+                d.state = "data"; d.row = 0; d.col = 0; d.syncInDataAcc = 0;
+                d.pixAcc = 8; d.slotVotes = []; d.received = 0; d.startAt = performance.now(); d.lastDataAt = performance.now();
                 currentDataRef.current = new Uint8Array(d.width * d.height);
                 drawLive(d.width, d.height, currentDataRef.current);
                 setStatus("receiving"); setStatusText(`Receiving ${d.width}×${d.height} — drawing live…`);
+                setProgress(0);
               } else {
-                // Robust retry: back to waiting, keep the mic open (don't hard-error / hang)
-                d.state = "waiting"; d.syncAcc = 0; d.header = []; d.headerArmed = false; d.pixAcc = 0;
+                d.state = "waiting"; d.syncAcc = 0; d.header = []; d.headerArmed = false; d.headerArmedCount = 0; d.pixAcc = 0; d.slotVotes = [];
                 setStatus("listening"); setStatusText("Header missed — still listening, play again.");
               }
               break;
@@ -398,72 +490,50 @@ export default function App() {
         }
 
         if (d.state === "data") {
-          // Long sync => new frame (replay)
-          if (sync) {
-            d.syncInDataAcc += dt;
-            if (d.syncInDataAcc >= SYNC_DETECT_MS) {
-              d.state = "header"; d.header = []; d.headerArmed = false; d.pixAcc = 0; d.syncInDataAcc = 0;
-              setStatus("sync"); setStatusText("New sync — reading header…");
-              return;
-            }
-            if (d.expectSync) return; // short row sync — wait for it to end
-            // mid-row sync = row boundary
-            d.row++; d.col = 0; d.expectSync = true; d.pixAcc = 0;
-            if (d.row >= d.height) {
-              // finished (tolerate early sync at end)
-              const dt2 = (performance.now() - d.startAt) / 1000;
-              setElapsed(`Received in ${dt2.toFixed(2)}s`);
-              setStatus("done"); setStatusText("Done ✓");
-              let cs = 0;
-              for (let i = 0; i < d.width * d.height; i++) cs = (cs + currentDataRef.current[i]) & 255;
-              if (cs !== d.cs) setStatusText("Done — mostly there.");
-              listeningRef.current = false;
-              if (listenTimerRef.current) { clearInterval(listenTimerRef.current); listenTimerRef.current = null; }
-              if (listenStreamRef.current) { listenStreamRef.current.getTracks().forEach((t) => t.stop()); listenStreamRef.current = null; }
-            }
-            return;
-          }
-          d.syncInDataAcc = 0;
-          if (d.expectSync) {
-            d.expectSync = false;
-            d.pixAcc = 0;
-            return;
-          }
+          d.slotVotes.push(bestIdx);
           d.pixAcc += dt;
           while (d.pixAcc >= PIXEL_MS) {
             d.pixAcc -= PIXEL_MS;
-            const lvl = levelForFreq(freq);
+            const votes = d.slotVotes.splice(0);
+            const majority = votes.length ? mostCommon(votes) : bestIdx;
+            if (majority === null) continue;
+            if (majority === 16) {
+              d.syncInDataAcc += PIXEL_MS;
+              if (d.syncInDataAcc >= SYNC_DETECT_MS) {
+                d.state = "header"; d.header = []; d.headerArmed = false; d.headerArmedCount = 0; d.pixAcc = 0; d.slotVotes = []; d.syncInDataAcc = 0;
+                setStatus("sync"); setStatusText("New sync — reading header…");
+                return;
+              }
+              continue;
+            }
+            d.syncInDataAcc = 0;
+            const lvl = majority;
             const idxPix = d.row * d.width + d.col;
             if (idxPix < currentDataRef.current.length) {
               currentDataRef.current[idxPix] = lvl;
               d.received++;
+              d.lastDataAt = performance.now();
               drawLive(d.width, d.height, currentDataRef.current);
               const total = d.width * d.height;
-              setProgress(Math.min(100, Math.round((d.received / total) * 100)));
-              if (d.received % 32 === 0) setStatusText(`Receiving… ${d.received}/${total}`);
+              const pct = Math.min(100, Math.round((d.received / total) * 100));
+              const now2 = performance.now();
+              if (now2 - d.lastProgressAt > 120 || d.received >= total) {
+                setProgress(pct);
+                d.lastProgressAt = now2;
+                setStatusText(`Receiving… ${d.received}/${total}`);
+              }
               d.col++;
-              if (d.col >= d.width) {
-                d.col = 0; d.row++;
-                if (d.row >= d.height) {
-                  const dt2 = (performance.now() - d.startAt) / 1000;
-                  setElapsed(`Received in ${dt2.toFixed(2)}s`);
-                  setStatus("done"); setStatusText("Done ✓");
-                  let cs = 0;
-                  for (let i = 0; i < d.width * d.height; i++) cs = (cs + currentDataRef.current[i]) & 255;
-                  if (cs !== d.cs) setStatusText("Done — mostly there.");
-                  listeningRef.current = false;
-                  if (listenTimerRef.current) { clearInterval(listenTimerRef.current); listenTimerRef.current = null; }
-                  if (listenStreamRef.current) { listenStreamRef.current.getTracks().forEach((t) => t.stop()); listenStreamRef.current = null; }
-                  return;
-                }
-                d.expectSync = true; d.pixAcc = 0;
-                break;
+              if (d.col >= d.width) { d.col = 0; d.row++; }
+              if (d.received >= total) {
+                finishData(false);
+                return;
               }
             }
           }
         }
       }, 5);
     } catch (err: any) {
+      if (listenGenRef.current !== gen) return;
       setStatus("error");
       setStatusText(err?.name === "NotAllowedError" ? "Mic blocked — allow microphone to listen." : `Mic error: ${err?.message || "unavailable"}`);
     }
@@ -514,7 +584,7 @@ export default function App() {
             {status === "playing" ? <StopIcon /> : <PlayIcon />} {status === "playing" ? "Stop" : "Play sound"}
           </button>
           <div className={`status ${status === "playing" ? "playing" : ""}`}><span className="dot" />{statusText}{elapsed ? ` • ${elapsed}` : ""}</div>
-          <div className="note">Two phones face-to-face, quiet place, volume up. 32px = fast (~10–15 seconds).</div>
+          <div className="note">Two phones face-to-face, quiet place, volume up. Drawing starts live, full picture ~20–25s.</div>
         </div>
       )}
 
@@ -522,6 +592,10 @@ export default function App() {
         <div className="card">
           <button className="back" onClick={backToStart}>← Start</button>
           <canvas ref={orbRef} className="orb" width={220} height={220} />
+          <figure className="tinyWrap">
+            <canvas ref={levelsRef} width={640} height={96} className="levels" />
+            <figcaption>Live soundwaves coming in</figcaption>
+          </figure>
           <canvas ref={canvasRef} width={640} height={400} className="live" />
           <div className="progress"><i style={{ width: `${progress}%` }} /></div>
           <button className={`primary ${status === "listening" || status === "receiving" || status === "sync" ? "stop" : ""}`} onClick={status === "listening" || status === "receiving" || status === "sync" ? stopListen : startListen}>
