@@ -22,6 +22,7 @@ function fmtElapsed(sec: number): string {
   return `${(sec / 3600).toFixed(1)} h`;
 }
 
+
 const ArrowUpIcon = () => (
   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7" /></svg>
 );
@@ -89,8 +90,9 @@ export default function App() {
   const meterGradRef = useRef<{ h: number; grad: CanvasGradient } | null>(null);
   // reused decode buffers (allocated once per session)
   const bufRef = useRef(new Float32Array(1024));
-  const histRef = useRef(new Float32Array(288));
+  const histRef = useRef(new Float32Array(512));
   const magsRef = useRef(new Float32Array(5));
+  const debugRef = useRef<HTMLSpanElement | null>(null);
 
   const decRef = useRef({
     state: "waiting" as "waiting" | "leader" | "vis" | "header" | "data" | "finished",
@@ -247,7 +249,7 @@ export default function App() {
         const step = (2 * Math.PI * e.freq) / sr;
         for (let i = 0; i < n && idx < totalSamples; i++) {
           phase += step;
-          let s = Math.sin(phase) * 0.35;
+          let s = Math.sin(phase) * 0.9; // full blast — the tone has to reach the other phone
           if (i < fade) s *= i / fade;
           else if (i > n - fade) s *= (n - i) / fade;
           out[idx++] = s;
@@ -285,7 +287,7 @@ export default function App() {
     let eventIdx = 1;
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
-    gain.gain.value = 0.35;
+    gain.gain.value = 0.9; // full blast — the tone has to reach the other phone
     osc.type = "sine";
     osc.frequency.value = nextEvent?.freq ?? 1900;
     osc.connect(gain); gain.connect(ctx.destination);
@@ -380,6 +382,7 @@ export default function App() {
     if (wctx && waveRef.current) { wctx.fillStyle = "#000"; wctx.fillRect(0, 0, waveRef.current.width, waveRef.current.height); }
     drawLevelsFlat();
     setRxLabel(""); setRxHasImage(false);
+    if (debugRef.current) debugRef.current.textContent = "VIS — · rows 0 · last quiet";
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -456,7 +459,7 @@ export default function App() {
     {
       const step = Math.max(1, Math.floor(hist.length / W));
       for (let i = 0, x = 0; i < hist.length && x <= W; i += step, x += 1) {
-        const y = freqToY(hist[i], H);
+        const y = hist[i] === 0 ? H / 2 : freqToY(hist[i], H); // 0 = silence -> flat
         if (x === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
       }
     }
@@ -466,7 +469,7 @@ export default function App() {
     ctx.beginPath();
     const step = Math.max(1, Math.floor(hist.length / W));
     for (let i = 0, x = 0; i < hist.length && x <= W; i += step, x += 1) {
-      const y = freqToY(hist[i], H);
+      const y = hist[i] === 0 ? H / 2 : freqToY(hist[i], H); // 0 = silence -> flat
       if (x === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
     }
     ctx.stroke();
@@ -647,10 +650,13 @@ export default function App() {
     listenCtxRef.current = ctx;
     void ctx.resume().catch(() => undefined);
     const src = ctx.createMediaStreamSource(stream);
+    const gain = ctx.createGain();
+    gain.gain.value = 2.5; // mic gain up: a quiet phone tone must clear the decode threshold
     const analyser = ctx.createAnalyser();
-    analyser.fftSize = 1024; // cheaper than 2048, still resolves 3ms bits via Goertzel
+    analyser.fftSize = 1024;
     analyser.smoothingTimeConstant = 0;
-    src.connect(analyser);
+    src.connect(gain);
+    gain.connect(analyser);
     listenStreamRef.current = stream;
     listeningRef.current = true;
     setStatusText("Listening — hold the sender phone near this one, volume up, quiet room.");
@@ -658,7 +664,9 @@ export default function App() {
     const buf = bufRef.current;
     const hist = histRef.current;
     const mags = magsRef.current;
-    const WINDOW = Math.max(32, Math.round((BIT_MS / 1000) * ctx.sampleRate)); // one data bit
+    // 6ms analysis window: long enough to separate 1100 vs 1200 Hz,
+    // short enough to still see single 5ms data bits.
+    const WINDOW = Math.max(32, Math.round((6 / 1000) * ctx.sampleRate));
     const tick = () => {
       if (!listeningRef.current || gen !== listenGenRef.current) return;
       analyser.getFloatTimeDomainData(buf);
@@ -666,11 +674,20 @@ export default function App() {
       const rms = rmsLevel(buf);
       levelSmoothRef.current = levelSmoothRef.current * 0.7 + rms * 0.3;
       const dom = dominantInto(hist, ctx.sampleRate, mags);
-      waveHistoryRef.current.push(dom);
+      const loudNow = rms > 0.008;
+      // Honest waterfall: only real tones draw a trace; silence records 0 (flat midline), never fake spikes.
+      waveHistoryRef.current.push(loudNow ? dom : 0);
       if (waveHistoryRef.current.length > 1200) waveHistoryRef.current.splice(0, 400); // amortized, no shift-per-tick
       stepDecoder(dom, rms);
       // UI at ~30fps only (every 32nd tick at 1ms) — DSP stays full-rate
       tickRef.current++;
+      // Honest debug readout, updated twice a second straight into the DOM (no React re-render)
+      if (tickRef.current % 500 === 0 && debugRef.current) {
+        const rxd = rxRef.current;
+        const visOk = decRef.current.state !== "waiting" && decRef.current.state !== "leader";
+        const rows = Math.max(0, rxd.row + 1);
+        debugRef.current.textContent = `VIS ${visOk ? "✓" : "—"} · rows ${rows}${rxd.h ? `/${rxd.h}` : ""} · last ${loudNow ? `${dom} Hz` : "quiet"}`;
+      }
       if (tickRef.current % 32 === 0) { drawLevels(); drawWave(); }
       void lastBlitRef;
     };
@@ -872,8 +889,9 @@ export default function App() {
           </div>
           <div className="rxScopeWrap" ref={scopeWrapRef}>
             <canvas ref={canvasRef} className="rxScope" />
-            {!rxHasImage && <div className="scanline" aria-hidden="true" />}
-            {!rxHasImage && <div className="scopeIdle">Listening…</div>}
+            {/* Idle = honest black. Everything on screen below moves ONLY when live mic samples arrive. */}
+            {!rxHasImage && <div className="rxHint">Meter low? Move closer · volume up · quiet room</div>}
+            <div className="rxDebug"><span ref={debugRef}>VIS — · rows 0 · last quiet</span></div>
             {/* Robot36 layout: thin waterfall strip pinned to the scope's bottom edge;
                 the scope itself is the whole page. Meter rides the strip's right edge. */}
             <div className="rxStrip">

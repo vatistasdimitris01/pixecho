@@ -8,8 +8,9 @@
 // Mode 0 = raw nibbles (4 bits/pixel). Mode 1 = RLE: per-row runs of
 // (12-bit count + 4-bit level) = 16 bits/run, auto-selected when smaller —
 // flat/simple images (most sent images) compress 10–50× and arrive in seconds.
-// Timing: BIT 3ms (333 baud, 2× faster than the previous 6ms) so a 96px image
-// takes ~75s raw and a simple one typically <20s; S is the fast default.
+// Timing: BIT 5ms (200 baud). 3ms bits could not be discriminated reliably
+// over air (1100 vs 1200 Hz needs a longer window than a 3ms bit) —
+// reliability over headline speed. Simple images still arrive in seconds via RLE.
 
 export const F0 = 1100;
 export const FSYNC = 1200;
@@ -17,7 +18,7 @@ export const F1 = 1500;
 export const FVIS = 1900;
 export const FEOC = 2300;
 
-export const BIT_MS = 3;
+export const BIT_MS = 5;
 export const VIS_BIT_MS = 30;
 export const SYNC_MS = 10;
 export const LEADER1_MS = 300;

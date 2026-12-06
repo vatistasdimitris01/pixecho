@@ -53,7 +53,7 @@ The UI always shows the autoranged estimate for the image you actually picked (`
 - **Monochrome only:** SSTV Y-only here — 16 gray levels. Spatial resolution is untouched in Original mode; color is not supported.
 - **Time:** SSTV is slow by nature. Raw air time scales with pixel count (a noisy 320×240 Original is ~15 min); RLE saves simple images, not photos. The app says the honest estimate before you play.
 - A real two-phone acoustic test (quiet room, distance/loudness tuning) is still the definitive check — the simulator proves the encode→decode chain, not the air.
-- The timing runs at 333 baud (3 ms bits) vs. broadcast Robot36's ~120 baud analog pixels — faster, but the VIS/payload are PixEcho's own, so external ham decoders will not decode this.
+- The timing runs at 200 baud (5 ms bits) vs. broadcast Robot36's ~120 baud analog pixels — faster, but the VIS/payload are PixEcho's own, so external ham decoders will not decode this.
 
 ## Tech
 

@@ -101,9 +101,6 @@ canvas.levels{display:block;width:100%;max-width:100%;background:#000;border:1px
 .rxIconBtn svg{width:22px;height:22px}
 .rxScopeWrap{flex:1 1 auto;min-height:0;position:relative;overflow:hidden;background:#000}
 .rxScope{position:absolute;inset:0;width:100%;height:100%;display:block;background:#000}
-.scanline{position:absolute;left:0;right:0;top:0;height:2px;background:linear-gradient(90deg,transparent,rgba(255,255,255,.45),transparent);pointer-events:none;animation:scan-sweep 3.5s ease-in-out infinite}
-@keyframes scan-sweep{0%{top:0%;opacity:0}12%{opacity:1}50%{top:calc(100% - 2px);opacity:1}62%{opacity:0}100%{top:0%;opacity:0}}
-.scopeIdle{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#6e6e73;font-size:14px;pointer-events:none}
 /* Robot36 layout: the scope IS the page; waterfall is a thin overlay strip pinned
    to the scope's bottom edge, controls float on top of it. Zero borders. */
 .rxStrip{position:absolute;left:0;right:0;bottom:0;height:64px;display:flex;align-items:stretch;padding:0;background:rgba(0,0,0,.55);pointer-events:none}
@@ -114,3 +111,5 @@ canvas.levels{display:block;width:100%;max-width:100%;background:#000;border:1px
 .rxControls .rxMain{background:#fff;color:#000}
 .rxMain{width:56px;height:56px;background:#fff;color:#000;border-radius:50%}
 .rxMain svg{width:24px;height:24px}
+.rxHint{position:absolute;top:10px;left:14px;color:#6e6e73;font-size:12px;pointer-events:none}
+.rxDebug{position:absolute;left:14px;bottom:72px;color:#6e6e73;font-size:12px;pointer-events:none;font-variant-numeric:tabular-nums}

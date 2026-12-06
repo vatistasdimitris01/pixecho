@@ -4,8 +4,9 @@
 import { CANDIDATE_FREQS, F0, FSYNC, F1, FVIS, FEOC } from "./audio";
 
 export function goertzel(samples: Float32Array, freq: number, sampleRate: number): number {
-  const k = Math.round((samples.length * freq) / sampleRate);
-  const w = (2 * Math.PI * k) / samples.length;
+  // Exact-frequency Goertzel (no FFT-bin rounding) so nearby SSTV tones
+  // (1100 vs 1200 Hz) stay separable on short windows.
+  const w = (2 * Math.PI * freq) / sampleRate;
   const cw = Math.cos(w), c = 2 * cw;
   let s0 = 0, s1 = 0, s2 = 0;
   for (let i = 0; i < samples.length; i++) {
