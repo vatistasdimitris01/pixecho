@@ -2,8 +2,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import "./App.css";
 import {
   BIT_MS, VIS_BIT_MS, CANDIDATE_FREQS,
-  FSYNC, F1, FVIS, FEOC, type ResId,
-  DEFAULT_WIDTH, MAX_WIDTH, MAX_DIM, BITS_PER_PIXEL, RESOLUTIONS,
+  F0, FSYNC, F1, FVIS, FEOC, type ResId,
+  DEFAULT_WIDTH, MAX_WIDTH, MAX_DIM, BITS_PER_PIXEL, RESOLUTIONS, MODE_RLE,
+  chooseMode,
   buildSSTVSequence, buildSSTVSequenceGen, checksum, estimateSSTVms, formatDuration,
   type ToneEvent,
 } from "./audio";
@@ -43,15 +44,15 @@ const ArrowRightIcon = () => (
   <svg className="arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6" /></svg>
 );
 
-type RxState = { w: number; h: number; data: Uint8Array; cs: number; col: number; row: number };
+type RxState = { w: number; h: number; data: Uint8Array; cs: number; col: number; row: number; mode: number };
 
 export default function App() {
   const [screen, setScreen] = useState<Screen>("start");
   const [status, setStatus] = useState<Status>("idle");
   const [statusText, setStatusText] = useState("Choose Sender or Receiver.");
-  const [pixels, setPixels] = useState<{ width: number; height: number; data: Uint8Array } | null>(null);
+  const [pixels, setPixels] = useState<{ width: number; height: number; data: Uint8Array; mode: number; estMs: number } | null>(null);
   const [isListening, setIsListening] = useState(false);
-  const [resId, setResId] = useState<ResId>("medium");
+  const [resId, setResId] = useState<ResId>("small");
   const [srcImg, setSrcImg] = useState<HTMLImageElement | null>(null);
   const [rxHasImage, setRxHasImage] = useState(false);
   const [rxLabel, setRxLabel] = useState("");
@@ -79,7 +80,7 @@ export default function App() {
   const listeningRef = useRef(false);
   const levelSmoothRef = useRef(0);
   const waveHistoryRef = useRef<number[]>([]);
-  const rxRef = useRef<RxState>({ w: 0, h: 0, data: new Uint8Array(0), cs: 0, col: 0, row: -1 });
+  const rxRef = useRef<RxState>({ w: 0, h: 0, data: new Uint8Array(0), cs: 0, col: 0, row: -1, mode: 0 });
   // offscreen at native rx resolution (1:1) + ImageData (the real pixel store)
   const rxOffRef = useRef<{ canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D; img: ImageData } | null>(null);
   const grayOffRef = useRef<{ canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D; img: ImageData } | null>(null);
@@ -97,6 +98,7 @@ export default function App() {
     visBits: [] as number[], nextSampleAt: 0,
     headerBytes: [] as number[], curByte: 0, curByteBits: 0,
     curPixel: 0, curPixelBits: 0,
+    rleTok: 0, rleTokBits: 0, rleLeft: 0, rleLvl: 0, rowFilled: 0, inSync: false,
   });
 
   // ---------- cheap drawing (ImageData, no per-pixel fillRect) ----------
@@ -223,13 +225,13 @@ export default function App() {
     sendCtxRef.current = ctx;
     void ctx.resume().catch(() => undefined);
     const { width: w, height: h, data } = pixels;
-    const totalMs = estimateSSTVms(w, h);
+    const totalMs = pixels.estMs;
     const totalSec = totalMs / 1000;
     const isOriginal = resId === "original";
     const useBuffer = !isOriginal && totalMs < 200_000;
 
     setStatus("playing");
-    setStatusText("SSTV transmitting — hold the other phone still, volume up.");
+    setStatusText(pixels.mode === MODE_RLE ? `SSTV transmitting (RLE compressed — flat areas compress, simple images take seconds) — hold the other phone still, volume up.` : `SSTV transmitting — hold the other phone still, volume up.`);
 
     if (useBuffer) {
       // Single pre-rendered AudioBuffer — no per-bit oscillator scheduling, no lag.
@@ -365,12 +367,12 @@ export default function App() {
   }, []);
 
   const resetRx = useCallback(() => {
-    rxRef.current = { w: 0, h: 0, data: new Uint8Array(0), cs: 0, col: 0, row: -1 };
+    rxRef.current = { w: 0, h: 0, data: new Uint8Array(0), cs: 0, col: 0, row: -1, mode: 0 };
     rxOffRef.current = null;
     waveHistoryRef.current = [];
     decRef.current = {
       state: "waiting", lastDominant: 0, runStart: 0,
-      visBits: [], nextSampleAt: 0, headerBytes: [], curByte: 0, curByteBits: 0, curPixel: 0, curPixelBits: 0,
+      visBits: [], nextSampleAt: 0, headerBytes: [], curByte: 0, curByteBits: 0, curPixel: 0, curPixelBits: 0, rleTok: 0, rleTokBits: 0, rleLeft: 0, rleLvl: 0, rowFilled: 0, inSync: false,
     };
     const c = canvasRef.current;
     if (c) { const x = c.getContext("2d"); if (x) { x.fillStyle = "#000"; x.fillRect(0, 0, c.width, c.height); } }
@@ -439,10 +441,28 @@ export default function App() {
       ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke();
     }
     const hist = waveHistoryRef.current;
-    if (!hist.length) return;
-    // polyline through at most W points (downsample — no 450 fillRects/tick)
+    if (!hist.length) {
+      // idle: faint flat mic line so the strip still reads alive (honest: silence is flat)
+      ctx.strokeStyle = "rgba(255,255,255,.12)";
+      ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(0, H / 2); ctx.lineTo(W, H / 2); ctx.stroke();
+      return;
+    }
+    // polyline through at most W points (downsample — no fillRects/tick);
+    // bright core + soft glow reads instantly as soundwaves.
+    ctx.strokeStyle = "rgba(255,255,255,.16)";
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    {
+      const step = Math.max(1, Math.floor(hist.length / W));
+      for (let i = 0, x = 0; i < hist.length && x <= W; i += step, x += 1) {
+        const y = freqToY(hist[i], H);
+        if (x === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      }
+    }
+    ctx.stroke();
     ctx.strokeStyle = "#fff";
-    ctx.lineWidth = 1.5;
+    ctx.lineWidth = 1.8;
     ctx.beginPath();
     const step = Math.max(1, Math.floor(hist.length / W));
     for (let i = 0, x = 0; i < hist.length && x <= W; i += step, x += 1) {
@@ -453,28 +473,50 @@ export default function App() {
   }
 
   // Row-major decoder (top→down). Runs in refs only; setStatus only on transitions.
+  // The bit clock is ANCHORED to tone edges, never free-running: VIS bits anchor on
+  // the final short FVIS ending into VIS bit 0, the header anchors on the end of the
+  // VIS, and each data row anchors on its sync ending. Sampling at bit centers keeps
+  // a 3ms bit inside its window at 1ms ticks — no phase drift, no skipped rows.
   function stepDecoder(dom: number, rms: number) {
     const d = decRef.current;
     const now = performance.now();
     const loud = rms > 0.008;
-    if (dom !== d.lastDominant) { d.lastDominant = dom; d.runStart = now; }
+    // dominant transitions: prevDom + prevRunMs describe the run that just ended
+    let prevDom = 0, prevRunMs = -1;
+    if (dom !== d.lastDominant) {
+      prevDom = d.lastDominant;
+      prevRunMs = now - d.runStart;
+      d.lastDominant = dom;
+      d.runStart = now;
+    }
     const runMs = now - d.runStart;
 
     if (d.state === "waiting" || d.state === "leader") {
       if (dom === FVIS && runMs > 120 && loud) {
-        d.state = "vis"; d.visBits = []; d.nextSampleAt = now + VIS_BIT_MS / 2;
+        d.state = "vis"; d.visBits = []; d.nextSampleAt = 0; // wait for the VIS edge
         setStatus("leader"); setStatusText("Leader found — reading SSTV header (VIS 40 · Robot36)…");
       }
       return;
     }
     if (d.state === "vis") {
+      if (d.nextSampleAt === 0) {
+        // anchor on the final short FVIS (10ms) ending into VIS bit 0 (F0/F1);
+        // the 300ms leader and the sync-gap FVIS runs do not match this edge.
+        if (prevDom === FVIS && prevRunMs >= 5 && prevRunMs <= 60 && (dom === F0 || dom === F1)) {
+          d.visBits = [];
+          d.nextSampleAt = d.runStart + VIS_BIT_MS / 2;
+        }
+        return;
+      }
       if (now >= d.nextSampleAt) {
-        d.visBits.push(dom === F1 ? 1 : 0);
         d.nextSampleAt += VIS_BIT_MS;
+        d.visBits.push(dom === F1 ? 1 : 0);
         if (d.visBits.length >= 10) {
           if (d.visBits[0] === 0 && d.visBits[9] === 1) {
             d.state = "header"; d.headerBytes = [];
-            d.curByte = 0; d.curByteBits = 0; d.nextSampleAt = now + BIT_MS / 2;
+            d.curByte = 0; d.curByteBits = 0;
+            // header follows VIS back-to-back: bit 0 center = VIS bit 9 center + 15 + 1.5ms
+            d.nextSampleAt = now + VIS_BIT_MS / 2 + BIT_MS / 2;
             setStatus("header"); setStatusText("VIS ok — reading size + checksum…");
           } else {
             d.state = "waiting";
@@ -492,12 +534,12 @@ export default function App() {
         if (d.curByteBits === 8) {
           d.headerBytes.push(d.curByte);
           d.curByte = 0; d.curByteBits = 0;
-          if (d.headerBytes.length === 5) {
-            const [wHi, wLo, hHi, hLo, cs] = d.headerBytes;
+          if (d.headerBytes.length === 6) {
+            const [mode, wHi, wLo, hHi, hLo, cs] = d.headerBytes;
             const w = (wHi << 8) | wLo;
             const h = (hHi << 8) | hLo;
             if (w >= 8 && w <= MAX_DIM && h >= 4 && h <= MAX_DIM && w * h <= 48_000_000) {
-              rxRef.current = { w, h, data: new Uint8Array(w * h), cs, col: 0, row: -1 };
+              rxRef.current = { w, h, data: new Uint8Array(w * h), cs, col: 0, row: -1, mode };
               // native offscreen at 1:1 + black ImageData
               const offC = document.createElement("canvas");
               offC.width = w; offC.height = h;
@@ -505,7 +547,8 @@ export default function App() {
               const img = octx.createImageData(w, h);
               for (let i = 0; i < img.data.length; i += 4) img.data[i + 3] = 255;
               rxOffRef.current = { canvas: offC, ctx: octx, img };
-              d.state = "data"; d.curPixel = 0; d.curPixelBits = 0; d.nextSampleAt = 0;
+              d.state = "data"; d.curPixel = 0; d.curPixelBits = 0;
+              d.rleTok = 0; d.rleTokBits = 0; d.inSync = false; d.nextSampleAt = 0;
               setStatus("data"); setStatusText(`Receiving ${w}×${h} — rows drawing top→down…`);
               setRxLabel(`${w}×${h} SSTV · VIS 40`); setRxHasImage(true);
             } else {
@@ -527,47 +570,61 @@ export default function App() {
         blitRx();
         return;
       }
-      // row sync: 1200Hz at the start of each row
-      if (dom === FSYNC && runMs > 5) {
-        if (d.nextSampleAt === 0) {
+      // row sync: 1200Hz for 10ms at the start of each row — advance the row
+      // exactly once per sync run, then anchor the bit clock on the sync ending.
+      if (dom === FSYNC) {
+        if (runMs > 3 && !d.inSync) {
+          d.inSync = true;
           rx.row++;
           rx.col = 0;
           d.curPixel = 0; d.curPixelBits = 0;
-          if (rx.row >= rx.h) { d.nextSampleAt = 0; return; }
-          d.nextSampleAt = now + runMs + BIT_MS / 2;
+          d.rleTok = 0; d.rleTokBits = 0;
+          d.nextSampleAt = 0;
         }
         return;
       }
-      if (rx.row < 0) return; // waiting for first row sync
-      if (d.nextSampleAt === 0) d.nextSampleAt = now + BIT_MS / 2;
-      if (now >= d.nextSampleAt && dom !== FSYNC) {
-        d.nextSampleAt += BIT_MS;
-        const bit = dom === F1 ? 1 : 0;
+      if (d.inSync) {
+        d.inSync = false;
+        d.nextSampleAt = d.runStart + BIT_MS / 2; // center of this row's first data bit
+      }
+      if (rx.row < 0 || rx.row >= rx.h) return;
+      if (d.nextSampleAt === 0 || d.nextSampleAt > now + BIT_MS) d.nextSampleAt = now + BIT_MS / 2;
+      if (now < d.nextSampleAt) return;
+      d.nextSampleAt += BIT_MS;
+      const bit = dom === F1 ? 1 : 0;
+      if (rx.mode === MODE_RLE) {
+        // RLE: 16-bit tokens (12-bit run count + 4-bit level) per row
+        d.rleTok = (d.rleTok << 1) | bit; d.rleTokBits++;
+        if (d.rleTokBits === 16) {
+          const count = d.rleTok >> 4, lvl = d.rleTok & 15;
+          d.rleTok = 0; d.rleTokBits = 0;
+          const n = Math.min(count, rx.w - rx.col);
+          const base = rx.row * rx.w + rx.col;
+          const before = rx.col;
+          for (let c = 0; c < n; c++) { rx.data[base + c] = lvl; paintPixel(rx.col + c, rx.row, lvl); }
+          rx.col += n;
+          if (rx.col >= rx.w) blitRx();
+          else if (Math.floor(rx.col / 32) !== Math.floor(before / 32)) blitRx();
+        }
+      } else {
+        // raw: 4 bits per pixel, MSB first
         d.curPixel = (d.curPixel << 1) | bit; d.curPixelBits++;
         if (d.curPixelBits === BITS_PER_PIXEL) {
           const lvl = d.curPixel & 15;
+          d.curPixel = 0; d.curPixelBits = 0;
           if (rx.col < rx.w && rx.row < rx.h) {
             rx.data[rx.row * rx.w + rx.col] = lvl;
             paintPixel(rx.col, rx.row, lvl);
           }
-          d.curPixel = 0; d.curPixelBits = 0;
           rx.col++;
           // live: blit every 32px within the row + full blit on row complete
           if (rx.col % 32 === 0) blitRx();
-          if (rx.col >= rx.w) {
-            blitRx();
-            d.nextSampleAt = 0; // wait for next row sync
-          }
+          if (rx.col >= rx.w) blitRx();
         }
-      }
-      if (d.nextSampleAt === 0 && dom !== FSYNC && rx.row < rx.h - 1) {
-        // safety: if sync was missed, keep the bit clock alive
-        d.nextSampleAt = now + BIT_MS / 2;
       }
       return;
     }
   }
-
   const startListen = useCallback(async () => {
     stopListen();
     resetRx();
@@ -591,7 +648,7 @@ export default function App() {
     void ctx.resume().catch(() => undefined);
     const src = ctx.createMediaStreamSource(stream);
     const analyser = ctx.createAnalyser();
-    analyser.fftSize = 1024; // was 2048 — cheaper, still resolves 6ms bits via Goertzel
+    analyser.fftSize = 1024; // cheaper than 2048, still resolves 3ms bits via Goertzel
     analyser.smoothingTimeConstant = 0;
     src.connect(analyser);
     listenStreamRef.current = stream;
@@ -601,7 +658,7 @@ export default function App() {
     const buf = bufRef.current;
     const hist = histRef.current;
     const mags = magsRef.current;
-    const WINDOW = 288; // ~6ms at 48kHz: one SSTV data bit
+    const WINDOW = Math.max(32, Math.round((BIT_MS / 1000) * ctx.sampleRate)); // one data bit
     const tick = () => {
       if (!listeningRef.current || gen !== listenGenRef.current) return;
       analyser.getFloatTimeDomainData(buf);
@@ -612,12 +669,12 @@ export default function App() {
       waveHistoryRef.current.push(dom);
       if (waveHistoryRef.current.length > 1200) waveHistoryRef.current.splice(0, 400); // amortized, no shift-per-tick
       stepDecoder(dom, rms);
-      // UI at ~30fps only (every 8th tick at 4ms) — DSP stays full-rate
+      // UI at ~30fps only (every 32nd tick at 1ms) — DSP stays full-rate
       tickRef.current++;
-      if (tickRef.current % 8 === 0) { drawLevels(); drawWave(); }
+      if (tickRef.current % 32 === 0) { drawLevels(); drawWave(); }
       void lastBlitRef;
     };
-    const timer = window.setInterval(tick, 4);
+    const timer = window.setInterval(tick, 1);
     listenTimerRef.current = timer;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [stopListen, resetRx, blitRx, paintPixel]);
@@ -649,12 +706,14 @@ export default function App() {
         const lum = 0.299 * d[i * 4] + 0.587 * d[i * 4 + 1] + 0.114 * d[i * 4 + 2];
         data[i] = Math.round((lum / 255) * 15) & 15;
       }
-      setPixels({ width: w, height: h, data });
-      const est = estimateSSTVms(w, h);
+      const chosen = chooseMode(w, h, data);
+      const est = estimateSSTVms(w, h, chosen.mode, chosen.rle.totalBits);
+      setPixels({ width: w, height: h, data, mode: chosen.mode, estMs: est });
+      const modeNote = chosen.mode === MODE_RLE ? "RLE compressed" : "raw";
       if (id === "original") {
-        setStatusText(`${w}×${h} original · no resize · ~${formatDuration(est)} to send — full size takes very long by air`);
+        setStatusText(`${w}×${h} original · no resize · ${modeNote} · ~${formatDuration(est)} to send — full size takes very long by air`);
       } else {
-        setStatusText(`${w}×${h} · SSTV Robot36 mono · ~${formatDuration(est)} to send`);
+        setStatusText(`${w}×${h} · SSTV Robot36 mono · ${modeNote} · ~${formatDuration(est)} to send`);
       }
     } catch {
       setStatus("error");
@@ -771,10 +830,10 @@ export default function App() {
             </div>
             <div className="resHint">
               {resId === "original"
-                ? pixels ? `${pixels.width}×${pixels.height}px full size · no resize · ~${formatDuration(estimateSSTVms(pixels.width, pixels.height))} to send — very long by air` : "Full original — no resize · exact size shown after upload · takes very long by air"
+                ? pixels ? `${pixels.width}×${pixels.height}px full size · no resize · ~${formatDuration(pixels.estMs)} to send — very long by air` : "Full original — no resize · exact size shown after upload · takes very long by air"
                 : pixels
-                  ? `${pixels.width}×${pixels.height}px · ~${formatDuration(estimateSSTVms(pixels.width, pixels.height))} to send · first row in ~2s`
-                  : `${resDef?.width ?? ""}px wide · ${resId === "small" ? "fastest, smallest" : resId === "medium" ? "balanced (default)" : resId === "large" ? "sharper, slower" : "sharpest scaled, slowest"}`}
+                  ? `${pixels.width}×${pixels.height}px · ~${formatDuration(pixels.estMs)} to send · first row in ~1s`
+                  : `${resDef?.width ?? ""}px wide · ${resId === "small" ? "fastest, smallest" : resId === "medium" ? "balanced" : resId === "large" ? "sharper, slower" : "sharpest scaled, slowest"}`}
             </div>
           </div>
           {pixels && (
@@ -794,7 +853,7 @@ export default function App() {
               {status === "playing"
                 ? <button className="primary stop" onClick={stopSend}><StopIcon /> Stop</button>
                 : <button className="primary" onClick={playSend}><PlayIcon /> Play SSTV tones</button>}
-              <p className="note">Original = your exact photo size, untouched — but SSTV is slow, so a big photo takes many minutes by air. First rows appear in ~2s at any size.</p>
+              <p className="note">Original = your exact photo size, untouched — but SSTV is slow, so a big photo takes many minutes by air. First rows appear in ~1s at any size.</p>
             </>
           )}
           {!pixels && (
@@ -815,16 +874,18 @@ export default function App() {
             <canvas ref={canvasRef} className="rxScope" />
             {!rxHasImage && <div className="scanline" aria-hidden="true" />}
             {!rxHasImage && <div className="scopeIdle">Listening…</div>}
-          </div>
-          <div className="rxStrip">
-            <canvas ref={waveRef} className="rxWave" />
-            <canvas ref={levelsRef} className="rxMeter" />
-          </div>
-          <div className="rxControls">
-            <button className="rxIconBtn rxMain" onClick={isListening ? stopListen : () => void startListen()} aria-label={isListening ? "Stop listening" : "Start listening"}>
-              {isListening ? <StopIcon /> : <MicIcon />}
-            </button>
-            <button className="rxIconBtn" onClick={saveRx} disabled={!rxHasImage} aria-label="Save image"><SaveIcon /></button>
+            {/* Robot36 layout: thin waterfall strip pinned to the scope's bottom edge;
+                the scope itself is the whole page. Meter rides the strip's right edge. */}
+            <div className="rxStrip">
+              <canvas ref={waveRef} className="rxWave" />
+              <canvas ref={levelsRef} className="rxMeter" />
+            </div>
+            <div className="rxControls">
+              <button className="rxIconBtn rxMain" onClick={isListening ? stopListen : () => void startListen()} aria-label={isListening ? "Stop listening" : "Start listening"}>
+                {isListening ? <StopIcon /> : <MicIcon />}
+              </button>
+              <button className="rxIconBtn" onClick={saveRx} disabled={!rxHasImage} aria-label="Save image"><SaveIcon /></button>
+            </div>
           </div>
         </div>
       )}
