@@ -1,0 +1,1 @@
+{"buildCommand":"pnpm run build","outputDirectory":"dist","framework":"vite","headers":[{"source":"/(.*)","headers":[{"key":"Cache-Control","value":"no-store"}]}]}
