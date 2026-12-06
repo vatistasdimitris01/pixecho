@@ -6,6 +6,7 @@ import {
   DEFAULT_WIDTH, MAX_WIDTH, BITS_PER_PIXEL, RESOLUTIONS,
   buildSSTVSequence, sequenceDurationMs, checksum, estimateSSTVms,
 } from "./audio";
+import { goertzel as dspGoertzel, rmsLevel, freqToY } from "./dsp";
 
 type Screen = "start" | "send" | "listen";
 type Status = "idle" | "listening" | "leader" | "vis" | "header" | "data" | "playing" | "done" | "error";
@@ -26,22 +27,19 @@ const PlayIcon = () => (
 const StopIcon = () => (
   <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg>
 );
+const MicIcon = () => (
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true"><rect x="9" y="2.5" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3.5"/></svg>
+);
+const SaveIcon = () => (
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg>
+);
+const BackIcon = () => (
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M19 12H5M11 6l-6 6 6 6"/></svg>
+);
 const ArrowRightIcon = () => (
   <svg className="arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
 );
 
-// ---- Goertzel magnitude for one exact frequency over a sample window ----
-function goertzel(samples: Float32Array, freq: number, sampleRate: number): number {
-  const k = Math.round((samples.length * freq) / sampleRate);
-  const w = (2 * Math.PI * k) / samples.length;
-  const cw = Math.cos(w), c = 2 * cw;
-  let s0 = 0, s1 = 0, s2 = 0;
-  for (let i = 0; i < samples.length; i++) {
-    s0 = samples[i] + c * s1 - s2;
-    s2 = s1; s1 = s0;
-  }
-  return Math.sqrt(s1 * s1 + s2 * s2 - c * s1 * s2);
-}
 
 export default function App() {
   const [screen, setScreen] = useState<Screen>("start");
@@ -58,7 +56,7 @@ export default function App() {
   const [srcImg, setSrcImg] = useState<HTMLImageElement | null>(null);
   const [rxHasImage, setRxHasImage] = useState(false);
   const [rxHasWave, setRxHasWave] = useState(false);
-  void rxHasWave; void setRxHasWave; void rxLabel;
+  void rxHasWave; void setRxHasWave; void rxLabel; void SignalIcon;
 
   const sendCtxRef = useRef<AudioContext | null>(null);
   const sendNodesRef = useRef<{ osc: OscillatorNode; gain: GainNode } | null>(null);
@@ -72,7 +70,6 @@ export default function App() {
   const listenTimerRef = useRef<number | null>(null);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const orbRef = useRef<HTMLCanvasElement | null>(null);
   const levelsRef = useRef<HTMLCanvasElement | null>(null);
   const waveRef = useRef<HTMLCanvasElement | null>(null);
   const listenGenRef = useRef(0);
@@ -227,6 +224,15 @@ export default function App() {
     setRxLabel(""); setRxHasImage(false); setRxHasWave(false);
   }, [drawGray]);
 
+  const saveRx = useCallback(() => {
+    const c = canvasRef.current;
+    if (!c || !rxRef.current.w) return;
+    const a = document.createElement("a");
+    a.download = "pixecho.png";
+    a.href = c.toDataURL("image/png");
+    a.click();
+  }, []);
+
   const startListen = useCallback(async () => {
     stopListen();
     resetRx();
@@ -268,15 +274,11 @@ export default function App() {
       analyser.getFloatTimeDomainData(buf);
       // rolling window (last WINDOW samples)
       hist.set(buf.subarray(buf.length - WINDOW));
-      // RMS level
-      let sum = 0;
-      for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
-      const rms = Math.sqrt(sum / buf.length);
+      const rms = rmsLevel(buf);
       levelSmoothRef.current = levelSmoothRef.current * 0.7 + rms * 0.3;
-      drawOrbOrb();
       drawLevels();
       // soundwave history (dominant freq mapped to y, one point per tick)
-      const mags = CANDIDATE_FREQS.map((f) => goertzel(hist, f, ctx.sampleRate));
+      const mags = CANDIDATE_FREQS.map((f) => dspGoertzel(hist, f, ctx.sampleRate));
       let dom = CANDIDATE_FREQS[0], best = -1;
       for (let i = 0; i < CANDIDATE_FREQS.length; i++) {
         if (mags[i] > best) { best = mags[i]; dom = CANDIDATE_FREQS[i]; }
@@ -294,63 +296,38 @@ export default function App() {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [stopListen, resetRx]);
 
-  function drawOrbOrb() {
-    const c = orbRef.current; if (!c) return;
-    const ctx = c.getContext("2d"); if (!ctx) return;
-    const W = c.width, H = c.height;
-    ctx.clearRect(0, 0, W, H);
-    const cx = W / 2, cy = H / 2;
-    const base = Math.min(W, H) * 0.30;
-    const idle = !listeningRef.current;
-    const lvl = idle
-      ? 0.10 + Math.sin(performance.now() / 900) * 0.05
-      : Math.min(1, levelSmoothRef.current * 6);
-    const r = base * (1 + lvl * 0.55);
-    // clean orb only: thin silver rim, empty black center
-    ctx.beginPath();
-    ctx.arc(cx, cy, r, 0, Math.PI * 2);
-    ctx.strokeStyle = `rgba(230,230,235,${0.35 + lvl * 0.6})`;
-    ctx.lineWidth = 1.4;
-    ctx.stroke();
-    // faint inner echo at higher levels
-    ctx.beginPath();
-    ctx.arc(cx, cy, r * (0.72 + lvl * 0.1), 0, Math.PI * 2);
-    ctx.strokeStyle = `rgba(255,255,255,${lvl * 0.18})`;
-    ctx.lineWidth = 1;
-    ctx.stroke();
-  }
   function drawLevels() {
     const c = levelsRef.current; if (!c) return;
     const ctx = c.getContext("2d"); if (!ctx) return;
     const W = c.width, H = c.height;
     ctx.fillStyle = "#000"; ctx.fillRect(0, 0, W, H);
-    const lvl = listeningRef.current ? Math.min(1, levelSmoothRef.current * 3) : 0;
-    const bars = 36, bw = W / bars;
-    for (let i = 0; i < bars; i++) {
-      const target = lvl * (1 - (i / bars) * 0.35);
-      const h = target * H;
-      ctx.fillStyle = i / bars < lvl ? "#fff" : "#2a2a2c";
-      ctx.fillRect(i * bw + 1, H - h, bw - 2, h);
-    }
+    const lvl = listeningRef.current ? Math.min(1, levelSmoothRef.current * 3.2) : 0;
+    const h = Math.round(lvl * H);
+    const grad = ctx.createLinearGradient(0, H, 0, 0);
+    grad.addColorStop(0, "#fff"); grad.addColorStop(0.7, "#d8d8de"); grad.addColorStop(1, "#8a8a8e");
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, H - h, W, h);
+    ctx.fillStyle = "#1a1a1c";
+    ctx.fillRect(0, 0, W, Math.max(0, H - h));
   }
   function drawWave() {
     const c = waveRef.current; if (!c) return;
     const ctx = c.getContext("2d"); if (!ctx) return;
     const W = c.width, H = c.height;
+    // waterfall strip: dark bg, thin frequency line, no border
     ctx.fillStyle = "#000"; ctx.fillRect(0, 0, W, H);
-    ctx.strokeStyle = "rgba(255,255,255,.12)"; ctx.beginPath();
+    ctx.strokeStyle = "rgba(255,255,255,.10)"; ctx.beginPath();
     ctx.moveTo(0, H / 2); ctx.lineTo(W, H / 2); ctx.stroke();
     const hist = waveHistoryRef.current;
     if (!hist.length) return;
-    const step = Math.max(2, Math.floor(W / 220));
     ctx.fillStyle = "#fff";
     for (let i = 0; i < hist.length; i += 2) {
       const x = (i / hist.length) * W;
-      const f = hist[i];
-      const y = H / 2 - ((f - 1500) / 1000) * (H * 0.4);
-      ctx.fillRect(x, y - 1, step, 2);
+      const y = freqToY(hist[i], H);
+      ctx.fillRect(x, y - 1, 2, 2);
     }
   }
+
 
   function stepDecoder(dom: number, rms: number) {
     const d = decRef.current;
@@ -510,7 +487,6 @@ export default function App() {
     const loop = () => {
       if (!alive || listeningRef.current) { raf = requestAnimationFrame(loop); return; }
       levelSmoothRef.current = 0;
-      drawOrbOrb();
       drawLevels();
       raf = requestAnimationFrame(loop);
     };
@@ -535,13 +511,14 @@ export default function App() {
 
   const goStart = () => { stopSend(); stopListen(); setScreen("start"); setStatus("idle"); setStatusText("Choose Sender or Receiver."); };
 
+  const rxTitle = status === "error" ? "Error" : status === "done" ? "Robot36 \u00b7 Done" : (status === "data" || status === "vis" || status === "header" || status === "leader") ? "Robot36" : "Listening";
   return (
-    <div className="wrap">
-      <header>
+    <div className={screen === "listen" ? "wrap rxWrap" : "wrap"}>
+      {screen !== "listen" && <header>
         <div className="eyebrow">PixEcho</div>
         <h1>Picture to<br />sound to picture.</h1>
         <p className="sub">Two phones. One shows an image. The other draws it live from the tones.</p>
-      </header>
+      </header>}
 
       {screen === "start" && (
         <>
@@ -610,23 +587,28 @@ export default function App() {
       )}
 
       {screen === "listen" && (
-        <div className="card listenCard">
-          <button className="back" onClick={goStart}>← Back</button>
-          <canvas ref={orbRef} width={448} height={448} className="orb" />
-          <canvas ref={levelsRef} width={480} height={40} className="levels" />
-          <div className="status live"><span className="dot" /><span>{statusText}</span></div>
-          <div className="imageWrap">
-            <canvas ref={canvasRef} width={480} height={320} className="rxImage" />
-            {!rxHasImage && <div className="waitingHint">Waiting for tones…</div>}
+        <div className="rx">
+          <div className="rxTop">
+            <button className="rxIconBtn" onClick={goStart} aria-label="Back"><BackIcon /></button>
+            <span className="rxTitle">{rxTitle}</span>
+            <span className="rxDot" data-on={isListening} />
           </div>
-          <canvas ref={waveRef} width={480} height={72} className="waveStrip" />
-          <div className="actions">
-            <button className="primary stop" onClick={stopListen} disabled={!isListening}><StopIcon /> Stop</button>
-            <button className="primary" onClick={() => void startListen()} disabled={isListening}><SignalIcon /> Start listening</button>
+          <div className="rxScopeWrap">
+            <canvas ref={canvasRef} width={640} height={420} className="rxScope" />
           </div>
-          <p className="note short">Pure SSTV decoder — phones close, volume up, quiet room.</p>
+          <div className="rxStrip">
+            <canvas ref={waveRef} width={640} height={128} className="rxWave" />
+            <canvas ref={levelsRef} width={24} height={128} className="rxMeter" />
+          </div>
+          <div className="rxControls">
+            <button className="rxIconBtn rxMain" onClick={isListening ? stopListen : () => void startListen()} aria-label={isListening ? "Stop listening" : "Start listening"}>
+              {isListening ? <StopIcon /> : <MicIcon />}
+            </button>
+            <button className="rxIconBtn" onClick={saveRx} disabled={!rxHasImage && !rxRef.current.w} aria-label="Save image"><SaveIcon /></button>
+          </div>
         </div>
       )}
     </div>
   );
 }
+
