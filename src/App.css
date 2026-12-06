@@ -1,5 +1,6 @@
 /* PixEcho — minimal monochrome, large type, hairlines, no shadows */
 *{box-sizing:border-box;margin:0;padding:0}
+html,body,#root{height:100%}
 html,body{
   background:#000;color:#fff;
   font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text",Inter,system-ui,sans-serif;
@@ -79,8 +80,8 @@ button.primary:disabled{opacity:.32;cursor:not-allowed}
 canvas.levels{display:block;width:100%;max-width:100%;background:#000;border:1px solid #1f1f1f;border-radius:14px}
 .resBlock{width:100%;display:flex;flex-direction:column;gap:10px}
 .resLabel,.fieldLabel{font-size:11px;letter-spacing:.16em;text-transform:uppercase;color:#8a8a8e;font-weight:600}
-.resGrid{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
-.resBtn{height:44px;border-radius:12px;border:1px solid #2b2b2b;background:transparent;color:#fff;font-weight:650;cursor:pointer}
+.resGrid{display:flex;flex-wrap:wrap;gap:8px}
+.resBtn{flex:1 1 auto;min-width:64px;height:44px;padding:0 12px;border-radius:12px;border:1px solid #2b2b2b;background:transparent;color:#fff;font-weight:650;cursor:pointer;font-size:14px}
 .resBtn.active{background:#fff;color:#000;border-color:#fff}
 .resHint{font-size:13px;color:#8a8a8e;text-align:center}
 .placeholder{position:relative;width:100%}
@@ -88,33 +89,24 @@ canvas.levels{display:block;width:100%;max-width:100%;background:#000;border:1px
 .placeholderText small{color:#55555a;font-size:12px}
 .placeholder .soundwave{border-style:dashed;border-color:#333336}
 
-/* clean receiver — one stack, no clutter */
-.listenCard{gap:14px}
-.listenCard .orb{width:176px;height:176px}
-.listenCard .levels{height:32px;border-radius:10px}
-.imageWrap{position:relative;width:100%}
-.rxImage{display:block;width:100%;background:#000;border:1px solid #1f1f1f;border-radius:18px;aspect-ratio:3/2}
-.waitingHint{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#6e6e73;font-size:14px;pointer-events:none}
-.waveStrip{display:block;width:100%;background:#000;border:1px solid #1f1f1f;border-radius:14px;height:52px}
-.actions{display:flex;flex-direction:column;gap:10px;width:100%}
-.note.short{font-size:12px}
-button.primary:disabled{opacity:.32;cursor:not-allowed}
-
-/* --- Robot36 borderless receiver --- */
-.wrap.rxWrap{max-width:100%;padding:0;background:#000}
-.rx{display:flex;flex-direction:column;height:100dvh;background:#000}
-.rxTop{display:flex;align-items:center;gap:10px;padding:12px 14px}
-.rxTitle{font-size:15px;font-weight:600;letter-spacing:-.01em;color:#fff;flex:1}
-.rxDot{width:8px;height:8px;border-radius:50%;background:#333}
+/* --- Robot36 borderless receiver — full-page, portrait-first, 100dvh --- */
+.wrap.rxWrap{max-width:none;margin:0;padding:0;height:100dvh;min-height:0;overflow:hidden;background:#000;border:0}
+.rx{display:flex;flex-direction:column;height:100dvh;min-height:0;background:#000;border:0}
+.rxTop{flex:0 0 48px;height:48px;display:flex;align-items:center;gap:10px;padding:0 14px}
+.rxTitle{font-size:15px;font-weight:600;letter-spacing:-.01em;color:#fff;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rxDot{width:8px;height:8px;border-radius:50%;background:#333;flex:0 0 auto}
 .rxDot[data-on="true"]{background:#30d158}
-.rxIconBtn{background:transparent;border:0;color:#fff;width:44px;height:44px;display:flex;align-items:center;justify-content:center;cursor:pointer;padding:0}
+.rxIconBtn{background:transparent;border:0;color:#fff;width:44px;height:44px;display:flex;align-items:center;justify-content:center;cursor:pointer;padding:0;flex:0 0 auto}
 .rxIconBtn:disabled{opacity:.3;cursor:not-allowed}
 .rxIconBtn svg{width:22px;height:22px}
-.rxScopeWrap{flex:1;background:#000;position:relative;min-height:0}
-.rxScope{width:100%;height:100%;display:block;background:#000}
-.rxStrip{display:flex;gap:8px;padding:8px 12px 4px;align-items:stretch}
-.rxWave{flex:1;height:64px;display:block;background:#000;min-width:0}
-.rxMeter{width:20px;height:64px;display:block;background:#000;flex:0 0 20px}
-.rxControls{display:flex;gap:22px;justify-content:center;align-items:center;padding:12px 16px 20px}
+.rxScopeWrap{flex:1 1 auto;min-height:0;position:relative;overflow:hidden;background:#000}
+.rxScope{position:absolute;inset:0;width:100%;height:100%;display:block;background:#000}
+.scanline{position:absolute;left:0;right:0;top:0;height:2px;background:linear-gradient(90deg,transparent,rgba(255,255,255,.45),transparent);pointer-events:none;animation:scan-sweep 3.5s ease-in-out infinite}
+@keyframes scan-sweep{0%{top:0%;opacity:0}12%{opacity:1}50%{top:calc(100% - 2px);opacity:1}62%{opacity:0}100%{top:0%;opacity:0}}
+.scopeIdle{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#6e6e73;font-size:14px;pointer-events:none}
+.rxStrip{flex:0 0 64px;height:64px;display:flex;align-items:stretch;padding:0}
+.rxWave{flex:1 1 auto;min-width:0;width:100%;height:64px;display:block;background:#000}
+.rxMeter{flex:0 0 20px;width:20px;height:64px;display:block;background:#000}
+.rxControls{flex:0 0 72px;height:72px;display:flex;gap:22px;justify-content:center;align-items:center;padding:0 16px calc(8px + env(safe-area-inset-bottom,0px))}
 .rxMain{width:56px;height:56px;background:#fff;color:#000;border-radius:50%}
 .rxMain svg{width:24px;height:24px}

@@ -1,9 +1,11 @@
-// PixEcho SSTV v4 — standard SSTV tones, phone-slowed timing.
+// PixEcho SSTV — standard SSTV tones, phone-slowed timing, ROW-major top→down (Robot36 scan).
 // Freqs: 1100=0, 1200=sync, 1500=1, 1900=VIS, 2300=EOC
-// VIS 40 = Robot36 (standard). PixEcho-Lite sends Y-only mono, 4-bit (16
-// levels) column-major for phone acoustic speed. After VIS, 3 header bytes
-// (W,H,checksum) are sent as SSTV data bits so the decoder knows geometry.
-// Timing is slowed vs broadcast SSTV so a phone mic FFT can separate bits.
+// VIS 40 = Robot36. Payload: Y-only mono, 4-bit (16 levels), row-major: each row is
+// preceded by a 1200Hz sync, pixels left→right, rows top→down — so the receiver
+// paints scanlines top→down with a bright edge, recognizable after the first rows.
+// After VIS, 5 header bytes (W16BE, H16BE, checksum) are sent as SSTV data bits so
+// arbitrary widths (Original = native size, >255px) work. Timing slowed vs broadcast
+// so a phone mic FFT can separate bits.
 
 export const F0 = 1100;
 export const FSYNC = 1200;
@@ -18,8 +20,9 @@ export const LEADER1_MS = 300;
 export const LEADER2_MS = 300;
 export const EOC_MS = 300;
 export const DEFAULT_WIDTH = 96;
-export const MAX_WIDTH = 192;
+export const MAX_WIDTH = 192; // scaled S/M/L/Full cap; Original is uncapped (native)
 export const MIN_WIDTH = 8;
+export const MAX_DIM = 8192; // header (16-bit) + receiver allocation guard
 export const BITS_PER_PIXEL = 4;
 export const VIS_CODE = 40; // Robot36
 export const RESOLUTIONS = [
@@ -27,11 +30,22 @@ export const RESOLUTIONS = [
   { id: "medium", label: "M", width: 96 },
   { id: "large", label: "L", width: 128 },
   { id: "full", label: "Full", width: 192 },
+  { id: "original", label: "Original", width: 0 }, // 0 = native, no resize/compression
 ] as const;
 export type ResId = (typeof RESOLUTIONS)[number]["id"];
 export function estimateSSTVms(width: number, height: number): number {
-  const overhead = LEADER1_MS + 10 + LEADER2_MS + 10 + 10 + 10 + 10 * VIS_BIT_MS + 24 * BIT_MS + EOC_MS;
-  return overhead + width * (SYNC_MS + height * BITS_PER_PIXEL * BIT_MS);
+  const overhead = LEADER1_MS + 10 + LEADER2_MS + 10 + 10 + 10 + 10 * VIS_BIT_MS + 40 * BIT_MS + EOC_MS;
+  // row-major: height × (sync + width × 4 bits)
+  return overhead + height * (SYNC_MS + width * BITS_PER_PIXEL * BIT_MS);
+}
+export function formatDuration(ms: number): string {
+  const s = ms / 1000;
+  if (s < 60) return `${Math.round(s)}s`;
+  if (s < 3600) {
+    const m = s / 60;
+    return `${m < 10 ? m.toFixed(1) : Math.round(m)} min`;
+  }
+  return `${(s / 3600).toFixed(1)} h`;
 }
 export const CANDIDATE_FREQS = [F0, FSYNC, F1, FVIS, FEOC];
 
@@ -58,35 +72,42 @@ export function parseVisBits(bits: number[]): number | null {
   return code;
 }
 function headerBytes(width: number, height: number, pixels: Uint8Array) {
-  return [width & 255, height & 255, checksum(pixels)];
+  return [(width >> 8) & 255, width & 255, (height >> 8) & 255, height & 255, checksum(pixels)];
 }
-export function buildSSTVSequence(width: number, height: number, pixels: Uint8Array): ToneEvent[] {
-  const ev: ToneEvent[] = [];
-  const add = (f: number, d: number) => ev.push({ freq: f, durationMs: d });
-  add(FVIS, LEADER1_MS); add(FSYNC, 10); add(FSYNC, LEADER2_MS); add(FVIS, 10); add(FSYNC, 10); add(FVIS, 10);
-  for (const b of visBits()) add(b ? F1 : F0, VIS_BIT_MS);
+// Streaming generator: never materializes millions of events for Original mode.
+export function* buildSSTVSequenceGen(width: number, height: number, pixels: Uint8Array): Generator<ToneEvent> {
+  yield { freq: FVIS, durationMs: LEADER1_MS };
+  yield { freq: FSYNC, durationMs: 10 };
+  yield { freq: FSYNC, durationMs: LEADER2_MS };
+  yield { freq: FVIS, durationMs: 10 };
+  yield { freq: FSYNC, durationMs: 10 };
+  yield { freq: FVIS, durationMs: 10 };
+  for (const b of visBits()) yield { freq: b ? F1 : F0, durationMs: VIS_BIT_MS };
   for (const byte of headerBytes(width, height, pixels)) {
-    for (let k = 7; k >= 0; k--) add(((byte >> k) & 1) ? F1 : F0, BIT_MS);
+    for (let k = 7; k >= 0; k--) yield { freq: ((byte >> k) & 1) ? F1 : F0, durationMs: BIT_MS };
   }
-  for (let x = 0; x < width; x++) {
-    add(FSYNC, SYNC_MS);
-    for (let y = 0; y < height; y++) {
-      const lvl = pixels[y * width + x] & 15;
-      for (let k = 0; k < BITS_PER_PIXEL; k++) add(((lvl >> (BITS_PER_PIXEL - 1 - k)) & 1) ? F1 : F0, BIT_MS);
+  // ROW-major top→down (Robot36 scan)
+  for (let y = 0; y < height; y++) {
+    yield { freq: FSYNC, durationMs: SYNC_MS };
+    const rowStart = y * width;
+    for (let x = 0; x < width; x++) {
+      const lvl = pixels[rowStart + x] & 15;
+      for (let k = 0; k < BITS_PER_PIXEL; k++) yield { freq: ((lvl >> (BITS_PER_PIXEL - 1 - k)) & 1) ? F1 : F0, durationMs: BIT_MS };
     }
   }
-  add(FEOC, EOC_MS);
-  return ev;
+  yield { freq: FEOC, durationMs: EOC_MS };
+}
+export function buildSSTVSequence(width: number, height: number, pixels: Uint8Array): ToneEvent[] {
+  return [...buildSSTVSequenceGen(width, height, pixels)];
 }
 export function sequenceDurationMs(events: ToneEvent[]) { return events.reduce((a, b) => a + b.durationMs, 0); }
 
-// Ideal-string simulator mirroring live decoder state machine.
+// Ideal-string simulator mirroring live row-major decoder.
 export function decodeSSTVSequence(events: ToneEvent[]) {
   const samples: number[] = [];
   for (const e of events) for (let i = 0; i < Math.round(e.durationMs); i++) samples.push(e.freq);
   const at = (i: number) => samples[Math.max(0, Math.min(samples.length - 1, i))];
   let pos = 0;
-  // find leader VIS start (first long 1900 run ~)
   while (pos < samples.length && at(pos) !== FVIS) pos++;
   pos += 300; // leader1
   if (at(pos + 5) === FSYNC) pos += 10;
@@ -103,23 +124,29 @@ export function decodeSSTVSequence(events: ToneEvent[]) {
   const visCode = parseVisBits(vis);
   const readBit = () => { const f = at(pos + Math.floor(BIT_MS / 2)); pos += BIT_MS; return f === F1 ? 1 : 0; };
   let width = 0, height = 0, expectedCs = 0;
-  for (let by = 0; by < 3; by++) {
+  const hb: number[] = [];
+  for (let by = 0; by < 5; by++) {
     let v = 0;
     for (let k = 0; k < 8; k++) v = (v << 1) | readBit();
-    if (by === 0) width = v; else if (by === 1) height = v; else expectedCs = v;
+    hb.push(v);
   }
+  width = (hb[0] << 8) | hb[1];
+  height = (hb[2] << 8) | hb[3];
+  expectedCs = hb[4];
   const pixels = new Uint8Array(width * height);
-  let cx = -1, cy = 0; // first column sync brings cx to 0
+  let cx = 0, cy = -1; // first row sync brings cy to 0
   let guard = 0;
-  while (pos < samples.length && guard++ < 200000) {
+  const maxGuard = Math.min(20_000_000, width * height * 8 + 10000);
+  while (pos < samples.length && guard++ < maxGuard) {
     const f = at(pos);
     if (f === FEOC) break;
-    if (f === FSYNC) { pos += SYNC_MS; cx++; cy = 0; continue; }
-    if (cx >= width) break;
+    if (f === FSYNC) { pos += SYNC_MS; cy++; cx = 0; continue; }
+    if (cy < 0 || cy >= height) { pos += BIT_MS; continue; }
+    if (cx >= width) { pos += BIT_MS; continue; }
     let lvl = 0;
     for (let k = 0; k < BITS_PER_PIXEL; k++) lvl = (lvl << 1) | readBit();
     pixels[cy * width + cx] = lvl;
-    cy++;
+    cx++;
   }
   return { width, height, pixels, checksumOk: width > 0 && checksum(pixels) === expectedCs, vis: visCode };
 }

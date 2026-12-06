@@ -31,3 +31,21 @@ for (const [w, h, fill] of [[48, 32, (i: number) => i % 16], [96, 64, (i: number
   console.log(`  ${w}x${h}: ${(total / 1000).toFixed(1)}s total · ${(BIT_MS * 4 * w * h / 1000).toFixed(1)}s pixel data · first column ~${((VIS_BIT_MS * 10 + BIT_MS * 24 + SYNC_MS) / 1000).toFixed(2)}s`);
 }
 console.log("All SSTV simulations passed.");
+
+// Original-mode proof: width >255 (5-byte W16BE/H16BE header must not truncate)
+{
+  const w = 320, h = 240;
+  const pixels = new Uint8Array(w * h);
+  for (let i = 0; i < pixels.length; i++) pixels[i] = (i * 11) % 16;
+  const events = buildSSTVSequence(w, h, pixels);
+  const dec = decodeSSTVSequence(events);
+  assert(dec.vis === 40, "VIS=40 Robot36 320x240");
+  assert(dec.width === w && dec.height === h, `320x240 dims (no 1-byte truncation) got ${dec.width}x${dec.height}`);
+  assert(dec.checksumOk, "checksum 320x240");
+  let equal = true;
+  for (let i = 0; i < pixels.length; i++) if (dec.pixels[i] !== pixels[i]) { equal = false; break; }
+  assert(equal, "pixels equal 320x240 (row-major)");
+  const total = sequenceDurationMs(events);
+  console.log(`  320x240 Original: ${(total / 1000).toFixed(1)}s total air time`);
+}
+console.log("Original-mode 320x240 round-trip passed.");
