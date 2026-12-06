@@ -102,7 +102,7 @@ button.primary:disabled{opacity:.32;cursor:not-allowed}
 
 /* --- Robot36 borderless receiver --- */
 .wrap.rxWrap{max-width:100%;padding:0;background:#000}
-.rx{display:flex;flex-direction:column;min-height:100dvh;background:#000}
+.rx{display:flex;flex-direction:column;height:100dvh;background:#000}
 .rxTop{display:flex;align-items:center;gap:10px;padding:12px 14px}
 .rxTitle{font-size:15px;font-weight:600;letter-spacing:-.01em;color:#fff;flex:1}
 .rxDot{width:8px;height:8px;border-radius:50%;background:#333}
@@ -110,7 +110,7 @@ button.primary:disabled{opacity:.32;cursor:not-allowed}
 .rxIconBtn{background:transparent;border:0;color:#fff;width:44px;height:44px;display:flex;align-items:center;justify-content:center;cursor:pointer;padding:0}
 .rxIconBtn:disabled{opacity:.3;cursor:not-allowed}
 .rxIconBtn svg{width:22px;height:22px}
-.rxScopeWrap{flex:1;background:#000;position:relative;min-height:38vh}
+.rxScopeWrap{flex:1;background:#000;position:relative;min-height:0}
 .rxScope{width:100%;height:100%;display:block;background:#000}
 .rxStrip{display:flex;gap:8px;padding:8px 12px 4px;align-items:stretch}
 .rxWave{flex:1;height:64px;display:block;background:#000;min-width:0}
