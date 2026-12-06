@@ -317,7 +317,7 @@ export default function App() {
     const ctx = c.getContext("2d"); if (!ctx) return;
     const W = c.width, H = c.height;
     ctx.fillStyle = "#000"; ctx.fillRect(0, 0, W, H);
-    const lvl = Math.min(1, levelSmoothRef.current * 8);
+    const lvl = Math.min(1, levelSmoothRef.current * 3);
     const bars = 36, bw = W / bars;
     for (let i = 0; i < bars; i++) {
       const target = lvl * (1 - (i / bars) * 0.35);
@@ -503,7 +503,7 @@ export default function App() {
     const loop = () => {
       if (!alive || listeningRef.current) { raf = requestAnimationFrame(loop); return; }
       const tt = performance.now() / 1000;
-      levelSmoothRef.current = 0.06 + Math.sin(tt * 1.2) * 0.035;
+      levelSmoothRef.current = 0.045 + Math.sin(tt * 1.2) * 0.025;
       drawOrbOrb();
       if (!levelsRef.current?.hasAttribute("data-drawn")) drawLevels();
       raf = requestAnimationFrame(loop);
