@@ -34,3 +34,7 @@ pnpm install
 pnpm dev
 pnpm build
 ```
+
+## Live
+
+Production (Vercel): https://pixecho-sooty.vercel.app
