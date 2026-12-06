@@ -14,8 +14,8 @@ Best in a quiet room at arm's length. Loud rooms, cases, or low volume will corr
 
 The old receiver sat idle with an empty black orb, a solid black soundwave card and a solid black image box — nothing labeled, so it looked dead/broken before you even pressed Start. Now:
 
-- Orb breathes gently while idle with the caption "Breathing — tap Start listening", then becomes a live sound-level ring once listening.
-- Soundwave and received-image areas are labeled skeletons ("Waiting for tones…") with dashed outlines instead of black voids. Tones appear inside them live.
+- Orb breathes gently while idle (resting pulse — no fake mic data), then becomes a live sound-level ring once listening. Levels stay flat/empty until the mic actually runs.
+- One clean stack only: orb, honest levels, received image (single "Waiting for tones…"), compact incoming soundwave. No clutter labels, no fake bars.
 
 ## Size options (not just tiny 48×32)
 
